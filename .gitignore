@@ -1,0 +1,21 @@
+# Local runtime state and secrets
+.local/
+*.token
+*.db
+*.db-shm
+*.db-wal
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+
+# Node / VS Code
+node_modules/
+*.vsix
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.vscode/

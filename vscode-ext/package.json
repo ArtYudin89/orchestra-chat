@@ -1,0 +1,107 @@
+{
+  "name": "pult-orchestra-chat",
+  "displayName": "Пульт Оркестр Чат",
+  "description": "Лёгкий единый чат поверх локального шлюза CLI-оркестра (Antigravity, Codex и др.) и Пульта.",
+  "publisher": "artyudin89",
+  "version": "0.1.0",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Chat",
+    "Other"
+  ],
+  "main": "./extension.js",
+  "activationEvents": [],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "pult-orch",
+          "title": "Оркестр Чат",
+          "icon": "icons/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "pult-orch": [
+        {
+          "type": "webview",
+          "id": "pultOrch.chatView",
+          "name": "Единый чат"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "pultOrch.openTab",
+        "title": "Оркестр: открыть чат во вкладке",
+        "icon": "$(comment-discussion)"
+      },
+      {
+        "command": "pultOrch.attachActiveFile",
+        "title": "Оркестр: прикрепить активный файл в чат"
+      },
+      {
+        "command": "pultOrch.attachSelection",
+        "title": "Оркестр: прикрепить выделение в чат"
+      },
+      {
+        "command": "pultOrch.restartGateway",
+        "title": "Оркестр: перезапустить локальный шлюз"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "pultOrch.openTab",
+          "group": "navigation"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "pultOrch.openTab",
+          "when": "view == pultOrch.chatView",
+          "group": "navigation"
+        },
+        {
+          "command": "pultOrch.restartGateway",
+          "when": "view == pultOrch.chatView",
+          "group": "navigation"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Пульт Оркестр Чат",
+      "properties": {
+        "pultOrch.gatewayPort": {
+          "type": "integer",
+          "default": 47452,
+          "minimum": 1024,
+          "maximum": 65535,
+          "description": "Локальный loopback-порт шлюза orch-gateway (127.0.0.1)."
+        },
+        "pultOrch.pythonPath": {
+          "type": "string",
+          "default": "",
+          "description": "Путь к Python 3.9+ для запуска локального шлюза (пусто — автопоиск)."
+        },
+        "pultOrch.pultDir": {
+          "type": "string",
+          "default": "",
+          "description": "Путь к корню репозитория Orchestra Chat (пусто — автопоиск рядом с расширением)."
+        },
+        "pultOrch.taskTrackerUrl": {
+          "type": "string",
+          "default": "",
+          "description": "Базовый URL трекера задач (например https://tracker.example.com) для кликабельных ссылок по ключам задач; пусто — внешние ссылки отключены."
+        },
+        "pultOrch.autoStartGateway": {
+          "type": "boolean",
+          "default": true,
+          "description": "Запускать локальный шлюз автоматически, если порт 127.0.0.1:47452 не отвечает."
+        }
+      }
+    }
+  }
+}

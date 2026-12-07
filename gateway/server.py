@@ -1,0 +1,513 @@
+"""Loopback HTTP/1.1 API. SQLite is also the source for live SSE delivery."""
+from collections import OrderedDict
+import hmac
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import secrets
+import socket
+import tempfile
+import threading
+import time
+from urllib.parse import parse_qs, urlsplit
+
+from . import VERSION
+from .catalog import Catalog, Quotas
+from .history import HISTORY_LIMIT
+from .locks import ProviderBusy, ProviderLocks, clean_droid_settings
+from .manager import Manager, field, identifier, workspace
+from .redact import Redactor
+from .router import choose_route
+from .store import ApiError, Store, encode
+
+
+ROOT = Path(__file__).resolve().parent.parent
+LOCAL = ROOT / ".local"
+DEFAULT_DATA = LOCAL / "orch-gateway"
+DEFAULT_LOCKS = LOCAL / "orchestra/locks"
+DEFAULT_PORT = 47452
+TICKET_TTL = 30
+KEEPALIVE = 15
+GLOBAL_STREAM = "/api/events"
+MAX_BODY = 2 * 1024 * 1024
+SESSION_PATH = re.compile(r"/api/sessions/(s_[a-f0-9]{32})(?:/([a-z-]+)(?:/(q_[a-f0-9]{16,32})(/send-now)?)?)?\Z")
+HISTORY_PATH = re.compile(r"/api/history/([^/]+)/([^/]+)(/open)?\Z")
+WEBVIEW = re.compile(r"vscode-webview://[a-zA-Z0-9][a-zA-Z0-9._-]*\Z")
+LOG = logging.getLogger("gateway")
+
+
+def read_or_create_token(directory):
+    path = directory / "orch-gateway.token"
+    if not path.exists():
+        fd, temp = tempfile.mkstemp(prefix=".gateway-token-", dir=str(directory))
+        try:
+            with os.fdopen(fd, "w", encoding="ascii") as output:
+                output.write(secrets.token_hex(32))
+                output.flush()
+                os.fsync(output.fileno())
+            try:
+                # Publish the complete file without overwriting a concurrent creator.
+                os.link(temp, path)
+            except FileExistsError:
+                pass
+        finally:
+            Path(temp).unlink(missing_ok=True)
+    try:
+        token = path.read_text(encoding="ascii").strip()
+    except (OSError, UnicodeError):
+        raise RuntimeError("Не удалось прочитать orch-gateway.token.") from None
+    if not re.fullmatch(r"[a-fA-F0-9]{64}", token):
+        raise RuntimeError("Некорректный формат orch-gateway.token.")
+    return token
+
+
+class Tickets:
+    def __init__(self, clock=time.monotonic):
+        self.clock = clock
+        self.lock = threading.Lock()
+        self.items = OrderedDict()
+
+    def issue(self, session_id):
+        with self.lock:
+            now = self.clock()
+            while self.items and (len(self.items) >= 4096 or next(iter(self.items.values()))[1] <= now):
+                self.items.popitem(last=False)
+            ticket = secrets.token_urlsafe(32)
+            self.items[ticket] = (session_id, now + TICKET_TTL)
+            return {"ticket": ticket, "expires_in": TICKET_TTL}
+
+    def consume(self, session_id, ticket):
+        with self.lock:
+            row = self.items.get(ticket)
+            if row is None or row[0] != session_id:
+                return False
+            del self.items[ticket]
+            return self.clock() < row[1]
+
+
+class Gateway:
+    def __init__(self, data_dir, locks_dir, local=LOCAL, *, registry=None, command=None,
+                 quota_factory=None, home=None, environ=None):
+        data_dir = Path(data_dir).resolve()
+        self.state_lock = ProviderLocks(data_dir)
+        self.instance = identifier("g_")
+        try:
+            self.state_lock.acquire("gateway", self.instance)
+        except ProviderBusy:
+            raise RuntimeError("Папка данных уже используется другим шлюзом.") from None
+        self.store = None
+        try:
+            self.token = read_or_create_token(data_dir)
+            self.bearer = ("Bearer " + self.token).encode("ascii")
+            self.redactor = Redactor.load(local, self.token, os.environ if environ is None else environ, home)
+            locks = ProviderLocks(locks_dir)
+            self.catalog = Catalog(local, locks, registry=registry, command=command, home=home, environ=environ)
+            self.store = Store(data_dir / "state.db", self.redactor)
+            self.store.recover()
+            links_path = (os.environ if environ is None else environ).get("ORCH_PEER_LINKS_PATH")
+            if not links_path and home:
+                links_path = Path(home) / ".claude/state/peer-links.jsonl"
+            self.manager = Manager(self.store, self.catalog, locks, peer_links_path=links_path)
+            self.quotas = Quotas(local, quota_factory)
+            self.tickets = Tickets()
+            clean_droid_settings()
+        except BaseException:
+            if self.store:
+                self.store.close()
+            self.state_lock.release("gateway", self.instance)
+            raise
+
+    def close(self):
+        try:
+            for session_id in list(self.manager.acp):
+                try:
+                    self.manager.close_acp(session_id)
+                except Exception as exc:
+                    self.log_error("Сбой остановки CLI", exc)
+            self.quotas.close()
+        finally:
+            self.store.close()
+            self.state_lock.release("gateway", self.instance)
+
+    def log_error(self, label, exc):
+        LOG.error("%s", self.redactor.redact_text(f"{label} ({type(exc).__name__})."))
+
+
+class GatewayServer(ThreadingHTTPServer):
+    allow_reuse_address = os.name != "nt"
+    # Drain handlers before closing SQLite. SSE handlers wake when Manager stops.
+    daemon_threads = False
+
+    def __init__(self, port=DEFAULT_PORT, data_dir=DEFAULT_DATA, locks_dir=DEFAULT_LOCKS,
+                 allow_origins=(), **gateway_options):
+        self.app = None
+        super().__init__(("127.0.0.1", port), Handler)
+        try:
+            port = self.server_address[1]
+            self.hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+            self.origins = {f"http://{host}" for host in self.hosts}.union(allow_origins)
+            self.app = Gateway(data_dir, locks_dir, **gateway_options)
+        except BaseException:
+            super().server_close()
+            raise
+
+    def server_bind(self):
+        if os.name == "nt":
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+    def get_request(self):
+        sock, address = super().get_request()
+        sock.settimeout(16)
+        return sock, address
+
+    def handle_error(self, request, client_address):
+        if self.app is not None:
+            import sys
+            self.app.log_error("Сбой обработки HTTP", sys.exc_info()[1])
+
+    def server_close(self):
+        app, self.app = self.app, None
+        if app:
+            app.manager.stop()
+        try:
+            super().server_close()
+        finally:
+            if app:
+                app.close()
+
+
+def integer(value, maximum):
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{1,19}", value) or int(value) > maximum:
+        raise ApiError(400, "Некорректный числовой параметр.")
+    return int(value)
+
+
+def history_limit(query, key, default, maximum=HISTORY_LIMIT):
+    result = integer(query.get(key, [str(default)])[0], maximum)
+    if not result:
+        raise ApiError(400, "Некорректный числовой параметр.")
+    return result
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "orch-gateway/" + VERSION
+    origin = None
+
+    def log_message(self, format, *args):
+        # The default request line includes the single-use credential.
+        pass
+
+    def send_error(self, code, message=None, explain=None):
+        self.json(code, {"error": "Некорректный HTTP-запрос."})
+
+    def reply_headers(self, status, mime=None, length=None):
+        self.close_connection = True
+        self.send_response(status)
+        self.send_header("Connection", "close")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Vary", "Origin")
+        if self.origin:
+            self.send_header("Access-Control-Allow-Origin", self.origin)
+        if mime:
+            self.send_header("Content-Type", mime)
+        if length is not None:
+            self.send_header("Content-Length", str(length))
+
+    def json(self, status, data, history_indexing=False):
+        app = getattr(self, "app", None)
+        if app:
+            data = app.redactor.value(data)
+        body = encode(data).encode("utf-8")
+        self.reply_headers(status, "application/json; charset=utf-8", len(body))
+        if history_indexing:
+            self.send_header("X-History-Indexing", "true")
+            self.send_header("Access-Control-Expose-Headers", "X-History-Indexing")
+        if status == 429 and "retry_after" in data:
+            self.send_header("Retry-After", str(data["retry_after"]))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def preflight(self):
+        if not self.origin:
+            raise ApiError(403, "Требуется разрешённый Origin.")
+        method = self.headers.get("Access-Control-Request-Method")
+        if method and method not in ("GET", "POST", "PATCH", "DELETE"):
+            raise ApiError(403, "Метод предварительного запроса запрещён.")
+        headers = {value.strip().lower() for value in
+                   self.headers.get("Access-Control-Request-Headers", "").split(",") if value.strip()}
+        if not headers <= {"authorization", "content-type", "last-event-id"}:
+            raise ApiError(403, "Заголовок предварительного запроса запрещён.")
+        self.reply_headers(204)
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE")
+        self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, Last-Event-ID")
+        self.end_headers()
+
+    def check_boundaries(self):
+        if hasattr(self, "requestline") and len(self.requestline) > 8192:
+            raise ApiError(414, "Слишком длинный запрос.")
+        hosts = self.headers.get_all("Host", [])
+        if len(hosts) != 1 or hosts[0] not in self.server.hosts:
+            raise ApiError(403, "Host запрещён.")
+        origins = self.headers.get_all("Origin", [])
+        if origins:
+            if len(origins) != 1 or not (origins[0] in self.server.origins or WEBVIEW.fullmatch(origins[0])):
+                raise ApiError(403, "Origin запрещён.")
+            self.origin = origins[0]
+
+    def check_authorization(self, stream_session, query):
+        if "token" in query or "access_token" in query or any(
+                self.app.token in value for key, values in query.items() for value in [key, *values]):
+            raise ApiError(403, "Токен шлюза в URL запрещён.")
+        if self.command == "OPTIONS":
+            return
+        if self.command == "GET" and self.url.path == "/api/health":
+            return
+        ticket = query.get("ticket")
+        if ticket is not None:
+            if stream_session and len(ticket) == 1 and self.app.tickets.consume(stream_session, ticket[0]):
+                return
+            raise ApiError(401, "Недействительный билет SSE.")
+        auth = self.headers.get_all("Authorization", [])
+        if len(auth) != 1 or not hmac.compare_digest(auth[0].encode("latin-1"), self.app.bearer):
+            raise ApiError(401, "Требуется Bearer-токен шлюза.")
+
+    def body(self):
+        if self.headers.get("Transfer-Encoding"):
+            raise ApiError(400, "Transfer-Encoding не поддерживается.")
+        if len(self.headers.get_all("Content-Length", [])) > 1:
+            raise ApiError(400, "Неоднозначный Content-Length.")
+        length = integer(self.headers.get("Content-Length", "0"), 2**63 - 1)
+        if length > MAX_BODY:
+            raise ApiError(413, "Слишком большое тело запроса.")
+        if not length:
+            return {}
+        try:
+            data = json.loads(self.rfile.read(length).decode("utf-8"))
+            # Reject NaN, Infinity and isolated UTF-16 surrogates at the boundary.
+            encode(data).encode("utf-8")
+            if not isinstance(data, dict):
+                raise ValueError
+            return data
+        except (ValueError, RecursionError):
+            raise ApiError(400, "Требуется JSON-объект в UTF-8.") from None
+
+    def handle_api(self):
+        self.origin = None
+        self.app = self.server.app
+        try:
+            self.check_boundaries()
+            if not self.app:
+                raise ApiError(503, "Шлюз останавливается.")
+            self.url = urlsplit(self.path)
+            if self.url.netloc or self.url.scheme or self.url.fragment:
+                raise ApiError(400, "Некорректный URL.")
+            query = parse_qs(self.url.query, keep_blank_values=True, max_num_fields=64)
+            match = SESSION_PATH.fullmatch(self.url.path)
+            stream = None
+            if self.command == "GET":
+                if self.url.path == GLOBAL_STREAM:
+                    stream = GLOBAL_STREAM
+                elif match and match[2] == "stream" and not match[3]:
+                    stream = match[1]
+            self.check_authorization(stream, query)
+            if self.command == "OPTIONS":
+                self.preflight()
+            elif stream:
+                self.stream(stream, query)
+            else:
+                self.json(*self.dispatch(query, match))
+        except ApiError as exc:
+            self.json(exc.status, {"error": str(exc)})
+        except (ConnectionError, TimeoutError):
+            return
+        except (ValueError, UnicodeError):
+            self.json(400, {"error": "Некорректные параметры запроса."})
+        except Exception as exc:
+            if self.app:
+                self.app.log_error("Сбой шлюза", exc)
+            self.json(500, {"error": "Внутренняя ошибка шлюза."})
+
+    def __getattr__(self, name):
+        if name.startswith("do_"):
+            return self.handle_api
+        raise AttributeError(name)
+
+    def dispatch(self, query, match):
+        method, path = self.command, self.url.path
+        store, manager = self.app.store, self.app.manager
+        if path == "/api/health" and method == "GET":
+            with store.changed:
+                return 200, {"ok": True, "service": "orch-gateway", "version": VERSION,
+                             "pid": os.getpid(), "active_sessions": len(manager.turns)}
+        if path == "/api/models" and method == "GET":
+            return 200, {"models": self.app.catalog.models(), "auto_routing": True}
+        if path == "/api/route" and method == "POST":
+            data = self.body()
+            text = field(data, "text", limit=1024 * 1024)
+            mode = field(data, "mode", "default")
+            cwd = field(data, "cwd", limit=1024)
+            attachments = data.get("attachments", [])
+            if not isinstance(attachments, list):
+                raise ApiError(400, "Некорректное поле attachments.")
+            snapshot = self.app.quotas.project(self.app.quotas.collector.snapshot())
+            decision = choose_route(
+                self.app.catalog.models(),
+                snapshot,
+                text=text,
+                attachments=attachments,
+                cwd=cwd,
+                requested_mode=mode,
+            )
+            if decision is None:
+                raise ApiError(503, "Нет доступных моделей для автоматического выбора.")
+            return 200, decision
+        if path == GLOBAL_STREAM + "/stream-ticket" and method == "POST":
+            return 200, self.app.tickets.issue(GLOBAL_STREAM)
+        if (path, method) in (("/api/quotas", "GET"), ("/api/quotas/refresh", "POST")):
+            return self.app.quotas.read(manual=method == "POST")
+        if path == "/api/history" and method == "GET":
+            page, indexing = manager.history.page(
+                cwd=query.get("cwd", [None])[0], provider=query.get("provider", [""])[0],
+                q=query.get("q", [""])[0], limit=history_limit(query, "limit", 80))
+            return 200, page, indexing
+        history = HISTORY_PATH.fullmatch(path)
+        if history:
+            if history[3] is None and method == "GET":
+                return 200, manager.history.detail(history[1], history[2],
+                                                   history_limit(query, "max_messages", 100, 2**31 - 1))
+            if history[3] and method == "POST":
+                return manager.open_history(history[1], history[2], self.body())
+        if path == "/api/sessions/dismiss-errors" and method == "POST":
+            data = self.body()
+            ids = store.dismiss_errors(workspace(data["cwd"]) if "cwd" in data else None)
+            return 200, {"dismissed": len(ids), "session_ids": ids}
+        if path == "/api/sessions":
+            if method == "POST":
+                return 201, {"session": manager.create(self.body())}
+            if method == "GET":
+                limit = integer(query.get("limit", ["50"])[0], 500)
+                cwd = workspace(query["cwd"][0]) if "cwd" in query else None
+                include = integer(query.get("include_archived", ["0"])[0], 1)
+                flags = query.get("only_deleted", ["0"])
+                if flags not in (["0"], ["1"]):
+                    raise ApiError(400, "Некорректный параметр only_deleted.")
+                before = query.get("before", [""])[0].split("|") if "before" in query else None
+                if before and (len(before) != 2 or len(before[0]) > 40 or not re.fullmatch(r"s_[a-f0-9]{32}", before[1])):
+                    raise ApiError(400, "Некорректная граница страницы.")
+                with store.changed:
+                    sessions = store.list(cwd, limit, include, before, only_deleted=flags == ["1"])
+                    archived = store.archived_count(cwd)
+                    deleted = store.deleted_count(cwd)
+                active = manager.history.session_extras(sessions, cwd)
+                return 200, {"sessions": sessions, "archived_count": archived, "deleted_count": deleted,
+                             "active_peer_runs": active}
+        if match:
+            if match[3]:
+                if match[2] != "queue":
+                    raise ApiError(404, "Неизвестный адрес.")
+                if method == "DELETE" and not match[4]:
+                    return 200, {"ok": True, "queue": manager.delete_queued(match[1], match[3])}
+                if method == "POST" and match[4]:
+                    return manager.send_immediate(match[1], queue_id=match[3])
+                raise ApiError(404, "Неизвестный адрес.")
+            return self.session_route(method, match[1], match[2])
+        raise ApiError(404, "Маршрут не найден.")
+
+    def session_route(self, method, session_id, action):
+        store, manager = self.app.store, self.app.manager
+        if action is None:
+            if method == "GET":
+                with store.changed:
+                    detail = store.detail(session_id)
+                session = detail["session"]
+                if session["parent_native_key"] or session["native_session_id"] and manager.history.ready:
+                    manager.history.session_extras([session], session["cwd"])
+                return 200, detail
+            if method == "PATCH":
+                return 200, {"session": manager.patch(session_id, self.body())}
+            if method == "DELETE":
+                manager.delete(session_id)
+                return 200, {"ok": True}
+        if method == "POST":
+            if action == "trash":
+                self.body()
+                session = manager.trash(session_id)
+                with store.changed:
+                    return 200, {"session": session, "deleted_count": store.deleted_count(None)}
+            if action == "restore":
+                self.body()
+                return 200, {"session": manager.restore(session_id)}
+            if action == "messages":
+                return manager.submit(session_id, self.body())
+            if action == "handoff":
+                return 201, {"session": manager.handoff(session_id, self.body())}
+            if action == "permission":
+                manager.permission(session_id, self.body())
+                return 200, {"ok": True}
+            if action == "interrupt":
+                manager.interrupt(session_id)
+                return 200, {"ok": True}
+            if action == "stream-ticket":
+                with store.changed:
+                    store.session(session_id)
+                    return 200, self.app.tickets.issue(session_id)
+        raise ApiError(404, "Маршрут не найден.")
+
+    def stream(self, session_id, query):
+        last = self.headers.get_all("Last-Event-ID", [])
+        if len(last) > 1:
+            raise ApiError(400, "Неоднозначный Last-Event-ID.")
+        cursor = last[0] if last and last[0] else query.get("after", [None])[0]
+        after = integer(cursor, 2**63 - 1) if cursor is not None else 0
+        store, manager = self.app.store, self.app.manager
+        global_stream = session_id == GLOBAL_STREAM
+        snapshot = None
+        with store.changed:
+            manager.available()
+            if global_stream:
+                snapshot = store.global_snapshot(after if cursor is not None else None)
+            else:
+                store.session(session_id)
+        self.reply_headers(200, "text/event-stream; charset=utf-8")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+        next_keepalive = time.monotonic() + KEEPALIVE
+        while True:
+            with store.changed:
+                if manager.closed:
+                    return
+                if global_stream:
+                    if snapshot is None and not store.has_global_cursor(after):
+                        snapshot = store.global_snapshot()
+                    if snapshot is not None:
+                        events = [snapshot]
+                        snapshot = None
+                    else:
+                        events = ([event for event in store.global_events if event["event_id"] > after]
+                                  if after < store.global_seq else [])
+                else:
+                    events = store.events_after(session_id, after)
+                if not events:
+                    if not global_stream:
+                        try:
+                            store.session(session_id)
+                        except ApiError:
+                            return
+                    if time.monotonic() < next_keepalive:
+                        store.changed.wait(timeout=max(0, next_keepalive - time.monotonic()))
+                        continue
+            if time.monotonic() >= next_keepalive:
+                self.wfile.write(b": keepalive\n\n")
+                next_keepalive = time.monotonic() + KEEPALIVE
+            for event in events:
+                after = event["event_id"]
+                safe = encode(self.app.redactor.value(event))
+                self.wfile.write(f"id: {after}\nevent: {event['type']}\ndata: {safe}\n\n".encode("utf-8"))
+            self.wfile.flush()

@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <!--CSP_META-->
+  <title>Пульт Оркестр Чат</title>
+  <link rel="stylesheet" href="<!--CSS_URI-->">
+</head>
+<body>
+  <div class="shell" id="shell">
+    <header class="topbar">
+      <div class="topbar-row">
+        <button type="button" class="icon-btn" id="btn-sidebar" title="Список чатов" aria-label="Список чатов">☰</button>
+        <div class="selectors">
+          <select id="sel-provider" aria-label="Провайдер"></select>
+          <select id="sel-model" aria-label="Модель"></select>
+          <select id="sel-effort" aria-label="Усилие"></select>
+          <label class="permission-mode" for="sel-mode">
+            <span>Разрешения</span>
+            <select id="sel-mode" title="Режим разрешений" aria-label="Режим разрешений" disabled></select>
+          </label>
+        </div>
+        <div class="topbar-actions">
+          <button type="button" class="btn small" id="btn-split-view" title="Открыть вторую колонку для параллельного чата" aria-controls="secondary-pane" aria-pressed="false">2 колонки</button>
+          <button type="button" class="btn small ghost" id="btn-handoff" title="Передать этот чат другой модели" hidden>Передать ⇄</button>
+          <button type="button" class="btn small" id="btn-new-chat" title="Новый чат">+ Чат</button>
+          <button type="button" class="icon-btn" id="btn-open-tab" title="Открыть чат во вкладке редактора">↗</button>
+        </div>
+      </div>
+      <div class="handoff-bar" id="handoff-bar" hidden>
+        <span>Передать в:</span>
+        <select id="sel-handoff-provider" aria-label="Целевой провайдер"></select>
+        <select id="sel-handoff-model" aria-label="Целевая модель"></select>
+        <button type="button" class="btn small primary" id="btn-handoff-go">Передать</button>
+        <button type="button" class="btn small ghost" id="btn-handoff-cancel">Отмена</button>
+      </div>
+      <div class="quotas-bar">
+        <div class="quota-pills" id="quota-pills">
+          <span class="pill muted">Квоты: загружаю…</span>
+        </div>
+        <div class="quotas-right">
+          <button type="button" class="btn small ghost" id="btn-all-quotas" aria-expanded="false" hidden>Все квоты ▾</button>
+          <span class="conn-dot" id="conn-dot" title="Статус шлюза"></span>
+          <button type="button" class="icon-btn tiny" id="btn-refresh-quotas" title="Обновить квоты (не чаще 60 с)">↻</button>
+        </div>
+      </div>
+    </header>
+
+    <div class="body-split">
+      <aside class="sidebar" id="sidebar" aria-label="История чатов">
+        <div class="sidebar-head">
+          <button type="button" class="seg-btn active" id="filter-cwd">Эта папка</button>
+          <button type="button" class="seg-btn" id="filter-all">Все</button>
+        </div>
+        <div class="sidebar-search">
+          <input id="history-search" type="search" placeholder="Поиск по чатам…" autocomplete="off" spellcheck="false">
+          <select id="history-provider" aria-label="Фильтр провайдера">
+            <option value="">Все CLI</option>
+            <option value="claude">Claude</option>
+            <option value="codex">Codex</option>
+            <option value="antigravity">Antigravity</option>
+            <option value="kimi">Kimi</option>
+            <option value="qwen">Qwen</option>
+            <option value="droid">Droid</option>
+          </select>
+        </div>
+        <div class="list-filters" aria-label="Фильтры чатов">
+          <button type="button" class="seg-btn" id="list-all" aria-pressed="true">Все</button>
+          <button type="button" class="seg-btn" id="list-active" aria-pressed="false">Активные</button>
+          <button type="button" class="seg-btn" id="list-no-errors" aria-pressed="false">Без ошибок</button>
+          <button type="button" class="seg-btn" id="list-groups" aria-pressed="true">Группы</button>
+          <button type="button" class="seg-btn" id="list-archive" aria-pressed="false" hidden>Архив (0)</button>
+          <button type="button" class="seg-btn" id="list-deleted" aria-pressed="false" hidden>Удалённые (0)</button>
+        </div>
+        <div class="session-list" id="session-list">
+          <p class="empty-hint">Загружаю историю…</p>
+        </div>
+      </aside>
+      <div class="sidebar-resizer" id="sidebar-resizer" title="Изменить ширину списка чатов"></div>
+
+      <main class="chat-col" id="primary-pane">
+        <div class="banner" id="banner" hidden></div>
+        <div class="deleted-bar" id="deleted-bar" hidden></div>
+        <div class="history-bar" id="history-bar" hidden>
+          <span id="history-bar-label">Просмотр прошлого чата</span>
+          <div class="history-bar-actions">
+            <button type="button" class="btn small primary" id="btn-history-resume">Продолжить</button>
+            <button type="button" class="btn small" id="btn-history-handoff">Передать</button>
+          </div>
+        </div>
+
+        <div class="session-meta" id="session-meta">
+          <div class="meta-chat" id="meta-chat" hidden>
+            <span class="meta-title" id="meta-title"></span>
+            <button type="button" class="icon-btn tiny" id="btn-rename" title="Переименовать чат" aria-label="Переименовать чат">✎</button>
+            <a class="task-badge" id="meta-task" target="_blank" rel="noopener noreferrer" hidden></a>
+            <button type="button" class="icon-btn tiny" id="btn-edit-task" title="Изменить ключ задачи">+ задача</button>
+            <span id="meta-editor"></span>
+          </div>
+          <span class="meta-cwd" id="meta-cwd" title="Рабочая папка"></span>
+          <span class="meta-status" id="meta-status">готов</span>
+          <span class="pill context-badge" id="meta-context" hidden></span>
+          <button type="button" class="btn small ghost context-hint" id="btn-context-hint" hidden></button>
+        </div>
+
+        <div class="timeline-wrap">
+          <section class="timeline" id="timeline" aria-live="polite">
+          <div class="welcome" id="welcome">
+            <h3>Единый чат Оркестра</h3>
+            <p>Один интерфейс для всех моделей поверх локальной службы (<code>127.0.0.1:47452</code>). Выберите модель сверху и напишите задачу — ссылки на файлы открываются прямо в редакторе.</p>
+          </div>
+          </section>
+          <button type="button" class="btn small" id="btn-scroll-bottom" hidden>↓ К новым сообщениям</button>
+        </div>
+
+        <div class="permissions-tray" id="permissions-tray"></div>
+        <div class="queue-tray" id="queue-tray" hidden></div>
+
+        <footer class="composer">
+          <div class="attachments" id="attachments"></div>
+          <textarea id="input-text" rows="3" placeholder="Напишите задачу… (Ctrl+Enter — отправить, Ctrl+V — скриншот, перетащите файл)" spellcheck="false"></textarea>
+          <div class="composer-bar">
+            <div class="composer-left">
+              <button type="button" class="btn small ghost" id="btn-attach-menu" title="Прикрепить файл, картинку или код из редактора">+</button>
+              <div class="attach-menu" id="attach-menu" hidden>
+                <button type="button" id="btn-pick-files">Выбрать файл или картинку с диска…</button>
+                <button type="button" id="btn-attach-file">Текущий открытый файл в редакторе</button>
+                <button type="button" id="btn-attach-sel">Выделенный фрагмент из редактора</button>
+              </div>
+            </div>
+            <div class="composer-right">
+              <button type="button" class="btn small danger" id="btn-stop" hidden>Стоп</button>
+              <button type="button" class="btn small primary" id="btn-send">Отправить</button>
+              <button type="button" class="btn small" id="btn-now" title="Прервать текущий ход и отправить немедленно (Ctrl+Shift+Enter)" hidden>Сейчас</button>
+            </div>
+          </div>
+        </footer>
+      </main>
+      <div id="split-resizer" class="split-resizer" role="separator" tabindex="0" hidden
+        aria-label="Ширина основной колонки" aria-orientation="vertical" aria-controls="primary-pane secondary-pane"
+        aria-valuemin="30" aria-valuemax="70" aria-valuenow="50"></div>
+      <section class="chat-col secondary-col" id="secondary-pane" hidden aria-label="Второй чат">
+        <header class="secondary-head">
+          <strong class="meta-title" id="secondary-title">Второй чат</strong>
+          <span class="prov-tag" id="secondary-provider"></span>
+          <span id="secondary-status"></span>
+          <span class="pill context-badge" id="secondary-context" hidden></span>
+          <button type="button" class="btn small ghost" id="btn-secondary-promote">В основную ⇄</button>
+          <button type="button" class="icon-btn" id="btn-secondary-close" aria-label="Закрыть вторую колонку" title="Закрыть вторую колонку">×</button>
+        </header>
+        <div class="banner" id="secondary-banner" hidden></div>
+        <div class="deleted-bar" id="secondary-deleted-bar" hidden></div>
+        <div class="history-bar" id="secondary-history-bar" hidden>
+          <span>Просмотр прошлого чата</span>
+          <button type="button" class="btn small primary" id="btn-secondary-resume">Продолжить</button>
+        </div>
+        <div class="timeline-wrap">
+          <div class="timeline" id="secondary-timeline" aria-live="polite">
+            <p class="welcome" id="secondary-welcome">Выберите «Открыть во второй колонке» в меню чата.</p>
+          </div>
+          <button type="button" class="btn small" id="btn-secondary-scroll-bottom" hidden>↓ К новым сообщениям</button>
+        </div>
+        <div class="permissions-tray" id="secondary-permissions-tray"></div>
+        <div class="queue-tray" id="secondary-queue-tray" hidden></div>
+        <footer class="composer" id="secondary-composer" hidden>
+          <div class="attachments" id="secondary-attachments"></div>
+          <textarea id="secondary-input" aria-label="Сообщение во второй чат" rows="2" placeholder="Напишите задачу… (Ctrl+Enter — отправить)" spellcheck="false"></textarea>
+          <div class="composer-right">
+            <button type="button" class="btn small danger" id="btn-secondary-stop" hidden>Стоп</button>
+            <button type="button" class="btn small primary" id="btn-secondary-send">Отправить</button>
+            <button type="button" class="btn small" id="btn-secondary-queue" hidden>В очередь</button>
+          </div>
+        </footer>
+      </section>
+    </div>
+  </div>
+
+  <dialog class="file-comparison" id="file-comparison" aria-labelledby="comparison-title">
+    <header><strong id="comparison-title"></strong>
+      <form method="dialog"><button class="icon-btn" aria-label="Закрыть сравнение">×</button></form>
+    </header>
+    <div class="comparison-versions">
+      <section><h3>До изменения</h3><pre id="comparison-before"></pre></section>
+      <section><h3>После изменения</h3><pre id="comparison-after"></pre></section>
+    </div>
+  </dialog>
+  <div class="session-context-menu" id="session-context-menu" role="menu" aria-label="Действия с чатом" hidden></div>
+  <script nonce="<!--NONCE-->" src="<!--RENDER_URI-->"></script>
+  <script nonce="<!--NONCE-->" src="<!--BRIDGE_URI-->"></script>
+  <script nonce="<!--NONCE-->" src="<!--APP_URI-->"></script>
+</body>
+</html>

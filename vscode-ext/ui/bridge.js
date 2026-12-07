@@ -1,0 +1,378 @@
+/* HostBridge abstraction shared by C1 (VS Code Webview) and C2 (Browser/Pult #chat).
+ * - In VS Code Webview: all HTTP & SSE calls go via extension host postMessage,
+ *   so the bearer token never enters Webview JS/DOM and CORS/PNA issues never arise.
+ * - In Browser (C2): uses direct fetch() + streaming SSE reader with Authorization header.
+ */
+(function (root, factory) {
+  const api = factory();
+  if (typeof module === "object" && module.exports) {
+    module.exports = api;
+  }
+  root.OrchBridge = api;
+})(typeof globalThis !== "undefined" ? globalThis : this, function () {
+  "use strict";
+
+  function parseUriList(value) {
+    return String(value || "").split(/\r?\n/).filter((s) => s && !s.startsWith("#")).map((s) => {
+      try {
+        const u = new URL(s.trim());
+        if (u.protocol !== "file:" || (u.hostname && u.hostname !== "localhost")) return "";
+        const p = decodeURIComponent(u.pathname);
+        return /^\/[A-Za-z]:\//.test(p) ? p.slice(1).replace(/\//g, "\\") : p;
+      } catch (_err) { return ""; }
+    }).filter(Boolean);
+  }
+
+  /**
+   * Incremental SSE parser handling arbitrary TCP chunk splits, CRLF/LF,
+   * multi-line data fields, comments (: keepalive), and monotonic event id tracking.
+   */
+  function createSseParser(onFrame) {
+    let buffer = "";
+    let pendingCr = false;
+    let eventName = "message";
+    let eventId = "";
+    let dataLines = [];
+
+    function dispatch() {
+      if (!dataLines.length && !eventId) {
+        eventName = "message";
+        return;
+      }
+      const rawData = dataLines.join("\n");
+      const frame = {
+        event: eventName || "message",
+        id: eventId,
+        data: rawData,
+      };
+      eventName = "message";
+      eventId = "";
+      dataLines = [];
+      if (rawData) {
+        onFrame(frame);
+      }
+    }
+
+    return {
+      feed(chunk) {
+        let str = String(chunk || "");
+        if (pendingCr) {
+          pendingCr = false;
+          if (str.startsWith("\n")) {
+            str = str.slice(1);
+          }
+        }
+        if (str.endsWith("\r")) {
+          pendingCr = true;
+          str = str.slice(0, -1) + "\n";
+        }
+        buffer += str.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+        let nl;
+        while ((nl = buffer.indexOf("\n")) !== -1) {
+          const line = buffer.slice(0, nl);
+          buffer = buffer.slice(nl + 1);
+          if (line === "") {
+            dispatch();
+            continue;
+          }
+          if (line.startsWith(":")) {
+            continue;
+          }
+          const colon = line.indexOf(":");
+          const field = colon === -1 ? line : line.slice(0, colon);
+          let val = colon === -1 ? "" : line.slice(colon + 1);
+          if (val.startsWith(" ")) {
+            val = val.slice(1);
+          }
+          if (field === "event") {
+            eventName = val;
+          } else if (field === "id") {
+            eventId = val;
+          } else if (field === "data") {
+            dataLines.push(val);
+          }
+        }
+      },
+      flush() {
+        if (buffer.length > 0) {
+          this.feed("\n");
+        }
+        dispatch();
+      },
+    };
+  }
+
+  function createVsCodeBridge(vscodeApi) {
+    let reqSeq = 0;
+    const pending = new Map();
+    const streams = new Map();
+    const listeners = new Set();
+
+    if (typeof window !== "undefined") {
+      window.addEventListener("message", (ev) => {
+        const msg = ev && ev.data;
+        if (!msg || typeof msg !== "object") {
+          return;
+        }
+        if (msg.type === "rpc_response" && pending.has(msg.reqId)) {
+          const slot = pending.get(msg.reqId);
+          pending.delete(msg.reqId);
+          clearTimeout(slot.timer);
+          if (msg.ok) {
+            slot.resolve(msg.result);
+          } else {
+            const err = new Error(msg.error || "Ошибка шлюза");
+            err.status = msg.status || 0;
+            err.data = msg.result;
+            slot.reject(err);
+          }
+          return;
+        }
+        if (msg.type === "sse_event" && streams.has(msg.streamId)) {
+          const sub = streams.get(msg.streamId);
+          sub.onEvent(msg.event);
+          return;
+        }
+        if (msg.type === "sse_status" && streams.has(msg.streamId)) {
+          const sub = streams.get(msg.streamId);
+          if (sub.onStatus) {
+            sub.onStatus(msg.status, msg.detail || "");
+          }
+          return;
+        }
+        if (msg.type === "host_push") {
+          for (const fn of listeners) {
+            fn(msg.event, msg.payload);
+          }
+        }
+      });
+    }
+
+    function callHost(type, payload, timeoutMs) {
+      return new Promise((resolve, reject) => {
+        const reqId = `r_${++reqSeq}`;
+        const timer = timeoutMs && setTimeout(() => {
+          pending.delete(reqId);
+          reject(new Error("Истекло время ожидания ответа VS Code."));
+        }, timeoutMs);
+        pending.set(reqId, { resolve, reject, timer });
+        vscodeApi.postMessage({ type, reqId, payload: payload || {} });
+      });
+    }
+
+    return {
+      kind: "vscode",
+      getState() { return vscodeApi.getState() || {}; },
+      setState(value) { vscodeApi.setState(value); },
+      savePastedImage(payload) { return callHost("save_pasted_image", payload); },
+      getConfig() {
+        return callHost("get_config");
+      },
+      request(method, apiPath, body, { timeoutMs } = {}) {
+        return callHost("api_request", { method, path: apiPath, body }, timeoutMs);
+      },
+      subscribeStream(sessionId, afterId, onEvent, onStatus) {
+        const streamId = `st_${++reqSeq}`;
+        streams.set(streamId, { onEvent, onStatus });
+        vscodeApi.postMessage({
+          type: "sse_open",
+          streamId,
+          payload: { sessionId, afterId: Number(afterId) || 0 },
+        });
+        return () => {
+          streams.delete(streamId);
+          vscodeApi.postMessage({ type: "sse_close", streamId });
+        };
+      },
+      subscribeGlobalEvents(onEvent, onStatus) {
+        return this.subscribeStream("global", 0, onEvent, onStatus);
+      },
+      notifyAttention(payload) {
+        vscodeApi.postMessage({ type: "notifyAttention", payload });
+      },
+      openExternal(url) {
+        return callHost("openExternal", { url });
+      },
+      openFile(filePath, line) {
+        return callHost("open_file", { path: filePath, line: line ? Number(line) : null });
+      },
+      showDiff(beforeText, afterText, title) {
+        return callHost("show_diff", { beforeText, afterText, title });
+      },
+      requestEditorContext() {
+        return callHost("get_editor_context");
+      },
+      pickFiles() {
+        return callHost("pick_files");
+      },
+      openInNewTab(sessionId) {
+        return callHost("open_in_tab", { sessionId: sessionId || "" });
+      },
+      restartGateway() {
+        return callHost("restart_gateway");
+      },
+      notifyStatus(text) {
+        vscodeApi.postMessage({ type: "status_bar", payload: { text: String(text || "") } });
+      },
+      onHostPush(fn) {
+        listeners.add(fn);
+        return () => listeners.delete(fn);
+      },
+    };
+  }
+
+  function createWebBridge(opts) {
+    const gatewayUrl = String((opts && opts.gatewayUrl) || "http://127.0.0.1:47452").replace(/\/$/, "");
+    const token = String((opts && opts.token) || "");
+    const workspaceCwd = String((opts && opts.workspaceCwd) || "");
+    const fetchImpl = (opts && opts.fetchImpl) || (typeof fetch === "function" ? fetch.bind(globalThis) : null);
+
+    function authHeaders(extra) {
+      const h = Object.assign({ Accept: "application/json" }, extra || {});
+      if (token) {
+        h.Authorization = `Bearer ${token}`;
+      }
+      return h;
+    }
+
+    return {
+      kind: "web",
+      getState() { return {}; },
+      setState() {},
+      async savePastedImage() { throw new Error("Вставка изображений доступна в VS Code."); },
+      async getConfig() {
+        return { gatewayUrl, workspaceCwd, initialSessionId: (opts && opts.initialSessionId) || "" };
+      },
+      async request(method, apiPath, body, { timeoutMs } = {}) {
+        if (!fetchImpl) {
+          throw new Error("fetch недоступен");
+        }
+        const headers = authHeaders(body !== undefined ? { "Content-Type": "application/json" } : null);
+        const resp = await fetchImpl(gatewayUrl + apiPath, {
+          method,
+          headers,
+          body: body !== undefined ? JSON.stringify(body) : undefined,
+          cache: "no-store",
+          signal: timeoutMs ? AbortSignal.timeout(timeoutMs) : undefined,
+        });
+        let data = null;
+        try {
+          data = await resp.json();
+        } catch (_e) {
+          data = null;
+        }
+        if (!resp.ok) {
+          const err = new Error((data && data.error) || `HTTP ${resp.status}`);
+          err.status = resp.status;
+          err.data = data;
+          throw err;
+        }
+        if (resp.headers && typeof resp.headers.get === "function" && resp.headers.get("X-History-Indexing") === "true" && data && typeof data === "object") {
+          data._indexing = true;
+        }
+        return data;
+      },
+      subscribeStream(sessionId, afterId, onEvent, onStatus) {
+        const controller = new AbortController();
+        let closed = false;
+        let lastId = Number(afterId) || 0;
+
+        async function run() {
+          let attempt = 0;
+          while (!closed) {
+            try {
+              if (onStatus) onStatus("connecting", "");
+              const headers = authHeaders({ Accept: "text/event-stream" });
+              if (lastId > 0) {
+                headers["Last-Event-ID"] = String(lastId);
+              }
+              const streamPath = sessionId === "global" ? "/api/events"
+                : `/api/sessions/${encodeURIComponent(sessionId)}/stream?after=${lastId}`;
+              const resp = await fetchImpl(
+                gatewayUrl + streamPath,
+                { method: "GET", headers, signal: controller.signal, cache: "no-store" }
+              );
+              if (!resp.ok || !resp.body) {
+                throw new Error(`SSE HTTP ${resp.status}`);
+              }
+              attempt = 0;
+              if (onStatus) onStatus("connected", "");
+              const reader = resp.body.getReader();
+              const decoder = new TextDecoder("utf-8");
+              const parser = createSseParser((frame) => {
+                if (frame.id && /^\d+$/.test(frame.id)) {
+                  lastId = frame.event === "snapshot" ? Number(frame.id) : Math.max(lastId, Number(frame.id));
+                }
+                try {
+                  const parsed = JSON.parse(frame.data);
+                  if (parsed && typeof parsed.event_id === "number") {
+                    lastId = Math.max(lastId, parsed.event_id);
+                  }
+                  onEvent(parsed);
+                } catch (_err) {
+                  // Ignore malformed SSE payload
+                }
+              });
+              while (!closed) {
+                const { value, done } = await reader.read();
+                if (done) break;
+                parser.feed(decoder.decode(value, { stream: true }));
+              }
+              parser.flush();
+              if (!closed) throw new Error("Поток закрыт.");
+            } catch (err) {
+              if (closed) break;
+              attempt += 1;
+              if (onStatus) onStatus("reconnecting", String(err && err.message ? err.message : err));
+              const delay = Math.min(8000, 500 * Math.pow(2, Math.min(attempt, 4)));
+              await new Promise((r) => setTimeout(r, delay));
+            }
+          }
+        }
+
+        run();
+        return () => {
+          closed = true;
+          controller.abort();
+        };
+      },
+      subscribeGlobalEvents(onEvent, onStatus) {
+        return this.subscribeStream("global", 0, onEvent, onStatus);
+      },
+      notifyAttention() {},
+      async openFile(filePath, line) {
+        if (typeof window !== "undefined" && filePath) {
+          const norm = String(filePath).replace(/\\/g, "/");
+          const suffix = line ? `:${Number(line)}` : "";
+          window.open(`vscode://file/${encodeURI(norm)}${suffix}`, "_blank");
+        }
+      },
+      async showDiff() {
+        return false;
+      },
+      async requestEditorContext() {
+        return null;
+      },
+      async pickFiles() {
+        return [];
+      },
+      async openInNewTab() {
+        return false;
+      },
+      async restartGateway() {
+        return false;
+      },
+      notifyStatus() {},
+      onHostPush() {
+        return () => {};
+      },
+    };
+  }
+
+  return {
+    parseUriList,
+    createSseParser,
+    createVsCodeBridge,
+    createWebBridge,
+  };
+});
