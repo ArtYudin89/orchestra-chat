@@ -10,6 +10,8 @@ import tempfile
 import time
 
 STALE_SECONDS = 300
+PID_CLOCK_SKEW_SECONDS = 5.0
+FILETIME_EPOCH_DIFF = 11_644_473_600.0
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 KIMI_PROVIDER = "kimi"
 
@@ -43,6 +45,67 @@ def pid_alive(pid):
         return False
     except PermissionError:
         return True
+    return True
+
+
+def process_start_time(pid):
+    if os.name != "nt" or type(pid) is not int or not 0 < pid <= 0xFFFFFFFF:
+        return None
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.GetProcessTimes.argtypes = (
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+    )
+    kernel.GetProcessTimes.restype = wintypes.BOOL
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    handle = kernel.OpenProcess(0x00001000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return None
+    try:
+        creation = wintypes.FILETIME()
+        exit_time = wintypes.FILETIME()
+        kernel_time = wintypes.FILETIME()
+        user_time = wintypes.FILETIME()
+        if not kernel.GetProcessTimes(
+            handle,
+            ctypes.byref(creation),
+            ctypes.byref(exit_time),
+            ctypes.byref(kernel_time),
+            ctypes.byref(user_time),
+        ):
+            return None
+        ticks = (creation.dwHighDateTime << 32) | creation.dwLowDateTime
+        return ticks / 10_000_000.0 - FILETIME_EPOCH_DIFF if ticks > 0 else None
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def lock_timestamp(path, record):
+    for key in ("startedAt", "created_at"):
+        value = record.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+            return value / 1000.0 if value > 1e11 else float(value)
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return None
+
+
+def lock_owner_alive(path, record):
+    pid = record.get("pid")
+    if not pid_alive(pid):
+        return False
+    started = process_start_time(pid)
+    locked_at = lock_timestamp(path, record)
+    if started is not None and locked_at is not None and started > locked_at + PID_CLOCK_SKEW_SECONDS:
+        return False
     return True
 
 
@@ -89,7 +152,7 @@ class ProviderLocks:
             return False
         record = read_lock(path)
         if type(record.get("pid")) is int:
-            return pid_alive(record["pid"])
+            return lock_owner_alive(path, record)
         try:
             return time.time() - path.stat().st_mtime < STALE_SECONDS
         except FileNotFoundError:
@@ -126,7 +189,7 @@ class ProviderLocks:
 
 
 def kimi_busy(directory):
-    return any(pid_alive(read_lock(path).get("pid")) for path in directory.glob("*.lock"))
+    return any(lock_owner_alive(path, read_lock(path)) for path in directory.glob("*.lock"))
 
 
 def clean_droid_settings(directory=None):

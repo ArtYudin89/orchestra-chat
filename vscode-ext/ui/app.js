@@ -126,6 +126,7 @@
     retrying: false,
     retryButton: null,
     sessionError: "",
+    refusalFallback: null,
     historySupported: true,
     historyIndexing: false,
     historyFollowups: 0,
@@ -167,7 +168,7 @@
     openToken: "secondaryOpenToken", unsubscribeStream: "secondaryUnsubscribeStream",
   };
   for (const key of ["openingId", "streamFrame", "queuedMessages", "turnError", "sessionError",
-    "pendingDraftKey", "contextStats", "retryButton", "retrying", "attachments"]) {
+    "pendingDraftKey", "contextStats", "retryButton", "retrying", "attachments", "refusalFallback"]) {
     secondaryFields[key] = "secondary" + key[0].toUpperCase() + key.slice(1);
   }
   for (const [key, field] of Object.entries(secondaryFields)) {
@@ -216,6 +217,24 @@
     updateDismissButton(chat);
   }
 
+  // Banner of an opened or reconnected chat. A reroute notice replaces the filter error it explains.
+  function showSessionBanner(chat) {
+    const failed = chat.activeSession?.status === "error";
+    if (failed && chat.refusalFallback) return showRefusalFallback(chat.refusalFallback, chat);
+    const error = failed && chat.sessionError;
+    showBanner(error || "", Boolean(error), chat);
+  }
+
+  function showRefusalFallback(payload, chat) {
+    const targetId = typeof payload.session_id === "string" ? payload.session_id : "";
+    showBanner(payload.message || "Ход остановлен фильтром безопасности.", !targetId && !payload.target_removed, chat);
+    if (targetId) {
+      const label = `Открыть чат ${R.PROVIDER_LABELS[payload.provider] || payload.provider || ""}`.trim();
+      chat.view.banner.appendChild(rowButton("btn small refusal-fallback", label,
+        "Перейти в связанный чат, где запрос повторён автоматически", () => openSession(targetId, chat)));
+    }
+  }
+
   function updateDismissButton(chat) {
     const session = chat.activeSession;
     const banner = chat.view.banner;
@@ -231,8 +250,10 @@
   }
 
   function canRetry(chat = state) {
+    // After a reroute the request lives on in the linked chat; a retry would only hit the filter again.
     return chat.activeSession?.status === "error" && !chat.activeSession.deleted_at &&
-      !chat.retrying && chat.messages.some((m) => m.role === "user");
+      !chat.retrying && chat.messages.some((m) => m.role === "user") &&
+      !(chat.refusalFallback && (chat.refusalFallback.session_id || chat.refusalFallback.target_removed));
   }
 
   function retryButton(chat = state) {
@@ -1070,7 +1091,8 @@
           diffs.set(path || idx, { idx, name: name || tc.name || "инструмент" });
         });
         const changes = diffs.size ? ` · изменено файлов: ${diffs.size}` : "";
-        const running = msg.tools.some((tc) => tc.status === "in_progress") ? " · выполняется…" : "";
+        const running = msg._streaming && msg.tools.some((tc) => tc.status === "in_progress")
+          ? " · выполняется…" : "";
         parts.push(`<details class="fold tools-group" data-fold-key="tools-group"${open.has("tools-group") ? " open" : ""}><summary>Инструменты: ${msg.tools.length}${changes}${running}`);
         if (diffs.size) {
           parts.push('<span class="tool-diffs">');
@@ -1082,7 +1104,10 @@
         parts.push("</summary>");
       }
       msg.tools.forEach((tc, idx) => {
-        const title = `${tc.name || "инструмент"} · ${tc.status || "in_progress"}`;
+        const status = tc.status || "in_progress";
+        const unconfirmed = status === "incomplete" ||
+          (!msg._streaming && (status === "in_progress" || status === "pending"));
+        const title = `${tc.name || "инструмент"} · ${unconfirmed ? "завершение не подтверждено" : status}`;
         const body = [tc.input ? `Вход:\n${tc.input}` : "", tc.output ? `Выход:\n${tc.output}` : ""].filter(Boolean).join("\n\n");
         const hasDiff = typeof tc.before_text === "string" && typeof tc.after_text === "string";
         const diffBtn = hasDiff
@@ -1286,6 +1311,8 @@
         }
       }
     }
+    const statusIsCurrent = typeof ev.event_id !== "number" ||
+      ev.event_id >= (chat.activeSession?.last_event_id || 0);
     const payload = ev.payload || {};
     switch (ev.type) {
       case "queue_updated":
@@ -1300,7 +1327,7 @@
         }
         break;
       case "session_status":
-        if (chat.activeSession) {
+        if (chat.activeSession && statusIsCurrent) {
           chat.activeSession.status = payload.status || chat.activeSession.status;
           if (!state.globalSessions) {
             const listed = state.sessions.find((s) => s.id === chat.activeSession.id);
@@ -1336,7 +1363,7 @@
       case "permission_request":
         if (payload.request_id) {
           chat.pendingPermissions.set(payload.request_id, payload);
-          if (chat.activeSession) chat.activeSession.status = "awaiting_permission";
+          if (chat.activeSession && statusIsCurrent) chat.activeSession.status = "awaiting_permission";
           renderPermissions(chat);
           refreshChatControls(chat);
         }
@@ -1370,25 +1397,29 @@
         }
         chat.streamingEl = null;
         chat.streamingMsg = null;
-        if (payload.stop_reason === "error") {
+        if (statusIsCurrent && payload.stop_reason === "error") {
           chat.sessionError = chat.turnError || payload.system_message || "Ошибка выполнения";
         }
+        if (statusIsCurrent) chat.refusalFallback = null;
         chat.turnError = "";
-        if (chat.activeSession) {
+        if (chat.activeSession && statusIsCurrent) {
           chat.activeSession.status = payload.stop_reason === "error" ? "error" : (payload.stop_reason === "cancelled" ? "stopped" : "idle");
           if (payload.native_session_id) {
             chat.activeSession.native_session_id = payload.native_session_id;
           }
         }
-        if (payload.stop_reason === "error") showBanner(chat.sessionError, true, chat);
-        chat.pendingPermissions.clear();
-        renderPermissions(chat);
+        if (statusIsCurrent) {
+          if (payload.stop_reason === "error") showBanner(chat.sessionError, true, chat);
+          chat.pendingPermissions.clear();
+          renderPermissions(chat);
+        }
         refreshChatControls(chat);
         loadSessions().catch(() => {});
         break;
       }
       case "error":
         chat.turnError = payload.message || "Ошибка выполнения";
+        if (!statusIsCurrent) break;
         chat.sessionError = chat.turnError;
         if (chat.activeSession) {
           chat.activeSession.status = "error";
@@ -1400,6 +1431,14 @@
         const msg = { role: "system", text: payload.message || "" };
         chat.messages.push(msg);
         appendMessage(msg, chat);
+        break;
+      }
+      case "refusal_fallback": {
+        if (!statusIsCurrent) break;
+        chat.refusalFallback = payload;
+        showRefusalFallback(payload, chat);
+        refreshChatControls(chat);
+        loadSessions().catch(() => {});
         break;
       }
       default:
@@ -1426,8 +1465,7 @@
         if (token !== chat.openToken) return;
         if (status === "connected") {
           setConnDot("ok", "Поток шлюза подключён");
-          const error = chat.activeSession?.status === "error" && chat.sessionError;
-          showBanner(error || "", Boolean(error), chat);
+          showSessionBanner(chat);
         } else if (status === "reconnecting") {
           setConnDot("warn", `Переподключение: ${detail}`);
           showBanner(`Связь со шлюзом прервалась, переподключаюсь… (${detail})`, false, chat);
@@ -1521,15 +1559,34 @@
       detail: (p.tool || p.title || "").slice(0, 160) });
   }
 
+  function compareSessionVersion(left, right) {
+    return (left.last_event_id || 0) - (right.last_event_id || 0) ||
+      (left.updated_at || "").localeCompare(right.updated_at || "");
+  }
+
+  function subscribeSessionList() {
+    state.unsubscribeGlobal?.();
+    state.unsubscribeGlobal = bridge.subscribeGlobalEvents?.(handleGlobalEvent, (status, detail) => {
+      if (status === "reconnecting") setConnDot("warn", detail || "Переподключаюсь к шлюзу…");
+      if (status === "connected") setConnDot("ok", "Поток шлюза подключён");
+    });
+  }
+
   function handleGlobalEvent(event) {
     const p = event.payload || {};
     if (event.type === "snapshot") {
       state.globalAfter = p.through_event_id ?? event.event_id ?? 0;
       state.globalSessions = new Map((p.sessions || []).filter((s) => !s.archived && !s.deleted_at).map((s) => [s.id, s]));
       const active = state.globalSessions.get(state.activeSession?.id);
-      if (active) { Object.assign(state.activeSession, active); updateContextStats(active); }
+      if (active && compareSessionVersion(active, state.activeSession) >= 0) {
+        Object.assign(state.activeSession, active);
+        updateContextStats(active);
+      }
       const right = state.globalSessions.get(secondary.activeSession?.id);
-      if (right) { Object.assign(secondary.activeSession, right); updateContextStats(right, secondary); }
+      if (right && compareSessionVersion(right, secondary.activeSession) >= 0) {
+        Object.assign(secondary.activeSession, right);
+        updateContextStats(right, secondary);
+      }
       const counts = Object.entries(p.archived_by_cwd || { "": p.archived_count || 0 });
       state.archiveCounts = new Map(counts.map(([cwd, n]) => [folderKey(cwd), n]));
       state.deletedCounts = new Map(Object.entries(p.deleted_by_cwd || { "": p.deleted_count || 0 })
@@ -1551,6 +1608,8 @@
     if (event.type !== "session_updated" && event.type !== "session_deleted") return;
     const session = p.session;
     const id = session?.id || p.session_id;
+    const known = state.globalSessions.get(id);
+    if (session && known && !p.archived_delta && !p.deleted_delta && compareSessionVersion(session, known) < 0) return;
     if (event.type === "session_deleted" || p.deleted_delta || p.archived_delta) {
       if (state.deleteId === id) resetDelete();
       if (menuTrigger?.closest(".session-item")?.dataset.sessionId === id) closeSessionMenu();
@@ -1562,13 +1621,16 @@
       closeRemovedChat(id);
     }
     if (session) {
-      if (secondary.activeSession?.id === id) {
+      if (secondary.activeSession?.id === id && compareSessionVersion(session, secondary.activeSession) >= 0) {
         Object.assign(secondary.activeSession, session);
         updateContextStats(session, secondary);
       }
       const rows = session.deleted_at ? state.deletedRows : session.archived ? state.archiveRows : state.globalSessions;
       rows.set(id, session);
-      if (state.activeSession?.id === id) { Object.assign(state.activeSession, session); updateContextStats(session); }
+      if (state.activeSession?.id === id && compareSessionVersion(session, state.activeSession) >= 0) {
+        Object.assign(state.activeSession, session);
+        updateContextStats(session);
+      }
     }
     if (p.archived_delta) {
       const cwd = folderKey(session?.cwd || p.cwd);
@@ -1628,24 +1690,27 @@
     else if (archive) state.archiveRows = rows;
     else {
       state.sessionLinks = rows;
-      if (state.globalSessions && state.globalAfter === beforeRead) {
+      if (state.globalSessions) {
         for (const [id, row] of rows) {
           const known = state.globalSessions.get(id);
-          if (known && !(known.updated_at > row.updated_at) && !(known.last_event_id > row.last_event_id)) {
+          if (!known) continue;
+          const version = compareSessionVersion(row, known);
+          // Equal versions can differ in attention metadata. Keep the stream's value after a concurrent update.
+          if (version > 0 || (version === 0 && state.globalAfter === beforeRead)) {
             state.globalSessions.set(id, row);
           }
         }
       }
     }
-    const current = rows.get(state.activeSession?.id);
-    if (current && !(state.activeSession.updated_at > current.updated_at)) {
-      Object.assign(state.activeSession, current);
-      updateContextStats(current);
-    }
-    const right = rows.get(secondary.activeSession?.id);
-    if (right && !(secondary.activeSession.updated_at > right.updated_at)) {
-      Object.assign(secondary.activeSession, right);
-      updateContextStats(right, secondary);
+    const currentRows = !paged && state.globalSessions ? state.globalSessions : rows;
+    for (const chat of [state, secondary]) {
+      const current = chat.activeSession;
+      if (!current || !rows.has(current.id)) continue;
+      const latest = currentRows.get(current.id);
+      if (latest && compareSessionVersion(latest, current) >= 0) {
+        Object.assign(current, latest);
+        updateContextStats(latest, chat);
+      }
     }
     if (state.globalSessions) {
       syncGlobalList();
@@ -1715,6 +1780,7 @@
     chat.retrying = false;
     chat.retryButton = null;
     chat.sessionError = "";
+    chat.refusalFallback = null;
     chat.previewHistory = null;
     chat.messages = [];
     chat.streamingMsg = null;
@@ -1875,9 +1941,13 @@
     chat.contextStats = res.context_stats || null;
     if (!chat.contextStats) updateContextStats(res.session, chat);
     const latest = state.globalSessions?.get(sessionId) || state.archiveRows.get(sessionId) || state.deletedRows.get(sessionId);
-    if (latest && latest.updated_at > res.session.updated_at) {
+    if (latest && compareSessionVersion(latest, res.session) > 0) {
       Object.assign(chat.activeSession, latest);
       updateContextStats(latest, chat);
+    } else if (latest && state.globalSessions?.has(sessionId) && !res.session.archived && !res.session.deleted_at
+        && compareSessionVersion(res.session, latest) > 0) {
+      state.globalSessions.set(sessionId, { ...res.session });
+      syncGlobalList();
     }
     chat.messages = Array.isArray(res.messages) ? res.messages : [];
     chat.queuedMessages = Array.isArray(res.queued_messages) ? res.queued_messages : [];
@@ -1893,7 +1963,8 @@
       renderPermissionModes(chat.activeSession.mode);
     }
     chat.sessionError = res.last_error || (res.session.status === "error" ? "Ошибка выполнения" : "");
-    showBanner(chat.sessionError, Boolean(chat.sessionError), chat);
+    chat.refusalFallback = res.refusal_fallback || null;
+    showSessionBanner(chat);
     markSelectedRow();
     renderPermissions(chat);
     renderQueue(chat);
@@ -2682,7 +2753,12 @@
       bridge.openInNewTab(state.activeSession ? state.activeSession.id : "").catch(() => {});
     });
     el.btnRefreshQuotas.addEventListener("click", () => loadQuotas(true));
-    document.addEventListener("visibilitychange", scheduleQuotas);
+    document.addEventListener("visibilitychange", () => {
+      if (bridge.kind === "web" && document.visibilityState === "visible" && state.unsubscribeGlobal) {
+        subscribeSessionList();
+      }
+      scheduleQuotas();
+    });
     el.btnAttachFile.addEventListener("click", () => addAttachmentFromEditor(false));
     el.btnAttachSel.addEventListener("click", () => addAttachmentFromEditor(true));
     el.btnPickFiles.addEventListener("click", async () => {
@@ -2745,6 +2821,7 @@
         openSession(payload.sessionId);
       } else if (eventName === "visibility") {
         state.quotaVisible = payload.visible;
+        if (payload.visible && state.unsubscribeGlobal) subscribeSessionList();
         scheduleQuotas();
       }
     });
@@ -2755,6 +2832,7 @@
     const token = state.openToken;
     const selectedId = state.openingId || state.activeSession?.id;
     state.unsubscribeGlobal?.();
+    state.unsubscribeGlobal = null;
     state.globalSessions = null;
     try {
       setConnDot("warn", "Подключаюсь к локальному шлюзу…");
@@ -2785,10 +2863,7 @@
       } else {
         updateControls();
       }
-      state.unsubscribeGlobal = bridge.subscribeGlobalEvents?.(handleGlobalEvent, (status, detail) => {
-        if (status === "reconnecting") setConnDot("warn", detail || "Переподключаюсь к шлюзу…");
-        if (status === "connected") setConnDot("ok", "Поток шлюза подключён");
-      });
+      subscribeSessionList();
       await opening;
     } catch (err) {
       if (boot !== state.bootstrapToken) return;

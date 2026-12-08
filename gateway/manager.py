@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import secrets
 import threading
+import time
 
 from . import claude_client, codex_client, droid_client, qwen_client
 from .acp_client import AcpClient
@@ -14,6 +15,7 @@ from .kimi_client import KimiClient
 from .locks import KIMI_PROVIDER, ProviderBusy
 from .peer_tree import TASK_KEY
 from .process import Cancelled, ClientError
+from . import refusal as safety
 from .store import ACTIVE, ApiError, encode, stamp
 
 
@@ -24,6 +26,10 @@ NATIVE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,254}\Z")
 # Pult also issues short alphanumeric prefixes, for example 1C and P.
 EXPLICIT_TASK_KEY = re.compile(r"(?:[A-Z]{2,10}|[A-Z0-9]{1,6})-[0-9]{1,6}")
 BUSY = "Сессия занята активным ходом."
+# A rerouted request waits in the queue of its Kimi chat while Kimi is busy; queue ids carry this prefix.
+REROUTE_QUEUE = "q_reroute_"
+REROUTE_POLL = 20
+REROUTE_WAIT = 4 * 3600
 PRINT_CLIENTS = {"claude": claude_client.run, "codex": codex_client.run, "qwen": qwen_client.run,
                  "factory": droid_client.run, "glm-zai": droid_client.run}
 
@@ -72,6 +78,22 @@ def workspace(value):
         raise ApiError(400, "Некорректная папка проекта.") from None
 
 
+def partial_work(turn, label):
+    """What a refused turn already did, for the next model: tool calls (inputs only) and the partial answer."""
+    text = "".join(turn.chunks.get("text_delta", ())).strip()
+    tools = list(turn.tools.values())[-20:]
+    if not text and not tools:
+        return ""
+    lines = [f"{label} успел в этом ходе до остановки (ход не завершён, проверь состояние файлов сам):"]
+    for tool in tools:
+        status = "incomplete" if tool["status"] in ("pending", "in_progress") else tool["status"]
+        detail = " ".join(str(tool.get("input") or "").split())[:300]
+        lines.append(f"- {tool['name']} ({status})" + (f": {detail}" if detail else ""))
+    if text:
+        lines.append("Частичный ответ:\n" + text[:2000])
+    return "\n".join(lines)
+
+
 def prompt_with_attachments(text, attachments):
     lines = []
     for item in attachments:
@@ -103,6 +125,7 @@ class Turn:
         self.permission_issue = None
         self.provider = session["provider"]
         self.context_tokens = 0
+        self.request = {}
 
     def record_usage(self, usage, *, fallback=False):
         if not isinstance(usage, dict) or fallback and self.context_tokens:
@@ -198,19 +221,24 @@ class Turn:
             interrupted = self.store.redactor.redact_text(self.acp_interruption())
             if interrupted:
                 reason, detail = "error", interrupted
+        final_tools = [
+            {**tool, "status": "incomplete"} if tool["status"] in ("pending", "in_progress") else tool
+            for tool in self.tools.values()
+        ]
         with self.store.transaction():
             result = {"stop_reason": reason, "native_session_id": self.native_id}
             if self.context_tokens:
                 self.store.set_context_tokens(self.session_id, self.context_tokens)
             if reason == "error" and not has_text:
                 message_id = self.store.message(self.session_id, "system", detail,
-                                                thinking if interrupted else "", self.tools.values() if interrupted else ())
+                                                thinking if interrupted else "", final_tools if interrupted else (),
+                                                kind="error")
                 if interrupted:
                     result["system_message"] = detail
             else:
-                message_id = self.store.message(self.session_id, "assistant", text, thinking, self.tools.values())
+                message_id = self.store.message(self.session_id, "assistant", text, thinking, final_tools)
                 if interrupted:
-                    self.store.message(self.session_id, "system", interrupted)
+                    self.store.message(self.session_id, "system", interrupted, kind="error")
             if reason == "error":
                 self.store.event(self.session_id, self.id, "error", {"message": detail})
             status = {"end_turn": "idle", "cancelled": "stopped", "error": "error"}[reason]
@@ -230,6 +258,9 @@ class Manager:
         self.deleting = set()
         self.immediate = set()
         self.closed = False
+        self.waiters = set()
+        self.reroute_wake = threading.Condition()
+        self.reroute_epoch = 0
 
     def session_fields(self, data, *, title="Новая сессия", allow_missing_cwd=False):
         provider = field(data, "provider")
@@ -339,7 +370,7 @@ class Manager:
                 self.store.message(session_id, message["role"], message["text"], message["thinking"],
                                    message["tools"], created_at=message["created_at"])
             if context:
-                self.store.message(session_id, "system", context)
+                self.store.message(session_id, "system", context, kind="context")
             return 201, {"session": self.store.session(session_id), "reused": False}
 
     def reused_history(self, session, data, item):
@@ -366,7 +397,7 @@ class Manager:
             fields.update(link_kind="handoff", parent_session_id=source["id"],
                           parent_native_key=f"{native_provider(source['provider'])}:{native_id}" if native_id else "")
             target = self.store.create(identifier("s_"), fields)
-            self.store.message(target["id"], "system", context)
+            self.store.message(target["id"], "system", context, kind="context")
             return target
 
     def patch(self, session_id, data):
@@ -454,6 +485,9 @@ class Manager:
                 raise ApiError(409, BUSY)
             if session["status"] in ACTIVE or session_id in self.turns:
                 raise ApiError(409, BUSY)
+            if queue_id and not self.store.queue_row(session_id, queue_id=queue_id):
+                # Sent or deleted meanwhile (e.g. a reroute waiter racing the owner's «send now»).
+                raise ApiError(409, "Сообщение очереди уже отправлено или удалено.")
             text = field(data, "text", limit=1024 * 1024)
             attachments = data.get("attachments", [])
             if (not isinstance(attachments, list) or len(attachments) > 100
@@ -471,6 +505,7 @@ class Manager:
             if not command:
                 raise ApiError(503, "CLI провайдера недоступен.")
             turn = Turn(self, session, identifier("t_"))
+            turn.request = {"text": text, "attachments": attachments}
             prompt = prompt_with_attachments(text, attachments)
             if not session["native_session_id"]:
                 context = self.store.system_context(session_id)
@@ -551,6 +586,7 @@ class Manager:
     def run(self, command, session, turn, prompt):
         provider, session_id = session["provider"], session["id"]
         reason, detail = "end_turn", ""
+        refused = None
         try:
             # Do not start the CLI until the message and idempotency key commit.
             with self.store.changed:
@@ -584,7 +620,7 @@ class Manager:
                         context = self.history.handoff_text(previous, "")
                         notice = "Сессия недоступна для ACP — продолжено с переносом контекста."
                         self.store.native(session_id, "")
-                        self.store.message(session_id, "system", notice)
+                        self.store.message(session_id, "system", notice, kind="notice")
                         self.store.event(session_id, turn.id, "notice", {"message": notice})
                     turn.native_id = ""
                     session = {**session, "native_session_id": ""}
@@ -595,6 +631,7 @@ class Manager:
             reason = "cancelled"
         except ClientError as exc:
             reason, detail = "error", self.store.redactor.redact_text(str(exc))
+            refused = exc if isinstance(exc, safety.SafetyRefusal) else None
         except Exception as exc:
             reason = "error"
             detail = f"Сбой {provider} ({type(exc).__name__})."
@@ -606,6 +643,7 @@ class Manager:
                     self.close_acp(session_id)
                 except Exception as exc:
                     reason, detail = "error", f"Сбой остановки CLI ({type(exc).__name__})."
+            reroute = False
             with self.store.changed:
                 try:
                     reason = turn.finish(reason, detail)
@@ -616,7 +654,11 @@ class Manager:
                         if provider == KIMI_PROVIDER:
                             self.locks.release(provider, turn.id)
                     finally:
-                        self.turns.pop(session_id, None)
+                        # A refused turn stays registered until its reroute ends, so delete,
+                        # immediate send and shutdown cancel it and wait instead of racing it.
+                        reroute = refused is not None and reason == "error"
+                        if not reroute:
+                            self.turns.pop(session_id, None)
                 if reason == "end_turn" and not self.closed and session_id not in self.deleting and session_id not in self.immediate:
                     row = self.store.queue_row(session_id)
                     if row:
@@ -627,6 +669,244 @@ class Manager:
                         except ApiError as exc:
                             with self.store.transaction():
                                 self.store.event(session_id, "", "error", {"message": str(exc)})
+            if provider == KIMI_PROVIDER:
+                self.wake_reroutes()
+            if reroute:
+                try:
+                    self.reroute_refusal(session, turn, refused)
+                finally:
+                    with self.store.changed:
+                        if self.turns.get(session_id) is turn:
+                            self.turns.pop(session_id, None)
+
+    def reroute_refusal(self, source, turn, refused):
+        """Repeat a request blocked by a safety filter in a linked Kimi chat; report why if not possible.
+
+        Runs on the refused turn's thread while the turn is still registered: a cancelled turn
+        (deleted chat, immediate send, shutdown) is not rerouted.
+        """
+        session_id, target = source["id"], safety.TARGET
+        if source["provider"] == target:
+            return
+        what = safety.describe(refused, LABELS[source["provider"]])
+
+        def stale():
+            return (self.closed or turn.cancelled.is_set() or session_id in self.deleting
+                    or session_id in self.immediate)
+
+        queued = 0
+        try:
+            with self.store.changed:
+                if stale():
+                    return
+                source = self.writable_chat(session_id)
+                row = self.store.db.execute("SELECT message_id FROM idempotency_keys WHERE session_id=? AND turn_id=?",
+                                            (session_id, turn.id)).fetchone()
+                first_user = self.store.db.execute("SELECT min(id) FROM messages WHERE session_id=? AND role='user'",
+                                                   (session_id,)).fetchone()[0] or 0
+                # System messages after the first request are notices and errors of earlier turns,
+                # filter verdicts among them: they stay here. The opening handoff context goes on.
+                previous = self.store.db.execute(
+                    "SELECT role,text FROM messages WHERE session_id=? AND id<? AND (role IN ('user','assistant') OR id<?) "
+                    "ORDER BY id DESC LIMIT 12", (session_id, row["message_id"] if row else 0, first_user)).fetchall()
+                queued = len(self.store.queue(session_id))
+            if not self.catalog.available(target):
+                notice = f"{what} Автоповтор в {LABELS[target]} не выполнен: недоступен. Передайте чат вручную через «Передать ⇄»."
+                started = None
+            else:
+                busy = self.catalog.busy_reason(target).rstrip(".")
+                mode = source["mode"] if source["mode"] in permission_modes(target) else "default"
+                fields = self.session_fields({"provider": target, "mode": mode, "cwd": source["cwd"],
+                                              "task_key": source["task_key"]},
+                                             title=source["title"], allow_missing_cwd=True)
+                # The owner's rule asks for Kimi at max: take it, or the highest level the model has.
+                models, _ = self.catalog.model_options(target, self.catalog.registry.items[target])
+                efforts = models.get(fields["model"], {}).get("efforts") or []
+                if efforts:
+                    fields["effort"] = "max" if "max" in efforts else efforts[-1]
+                native_id = source["native_session_id"]
+                fields.update(link_kind="handoff", parent_session_id=session_id,
+                              parent_native_key=f"{native_provider(source['provider'])}:{native_id}" if native_id else "")
+                # This text goes to the next model too: name the origin, keep the filter verdict
+                # in the source chat only.
+                context = f"Запрос перенесён из чата {LABELS[source['provider']]}."
+                if previous:
+                    context += "\n\n" + self.history.handoff_text([dict(item) for item in reversed(previous)], "")
+                done = partial_work(turn, LABELS[source["provider"]])
+                if done:
+                    context += "\n\n" + self.store.redactor.redact_text(done)
+                target_id = "s_" + self.store.key(f"refusal-fallback:{session_id}:{turn.id}")[:32]
+                key = f"refusal-fallback:{turn.id}"
+                with self.store.changed:
+                    if stale():
+                        return
+                    self.writable_chat(session_id)
+                    if self.store.db.execute("SELECT 1 FROM sessions WHERE id=?", (target_id,)).fetchone():
+                        return
+                    if busy:
+                        # Kimi is busy (its own terminal session or another chat): create the linked chat,
+                        # its context and the queued request atomically, then wait until Kimi is free.
+                        queue_id = REROUTE_QUEUE + turn.id
+                        with self.store.transaction():
+                            self.store.create(target_id, fields)
+                            self.store.message(target_id, "system", context, kind="context")
+                            self.store.enqueue(target_id, queue_id, self.store.key(key),
+                                               turn.request["text"], turn.request["attachments"])
+                            self.store.queue_event(target_id)
+                        self.wait_for_target(target_id, queue_id)
+                    else:
+                        with self.store.transaction():
+                            self.store.create(target_id, fields)
+                            self.store.message(target_id, "system", context, kind="context")
+                        try:
+                            self._start(target_id, {"idempotency_key": key, **turn.request})
+                        except ApiError as exc:
+                            if exc.status != 409:
+                                with self.store.transaction():
+                                    self.store.delete(target_id)
+                                raise
+                            busy = str(exc).rstrip(".")
+                            queue_id = REROUTE_QUEUE + turn.id
+                            with self.store.transaction():
+                                self.store.enqueue(target_id, queue_id, self.store.key(key),
+                                                   turn.request["text"], turn.request["attachments"])
+                                self.store.queue_event(target_id)
+                            self.wait_for_target(target_id, queue_id)
+                        except BaseException:
+                            # Kimi failed to start: leave no empty chat.
+                            with self.store.transaction():
+                                self.store.delete(target_id)
+                            raise
+                started = {"session_id": target_id, "provider": target, "model": fields["model"],
+                           "effort": fields["effort"], "queued": bool(busy)}
+                level = " · ".join(value for value in (fields["model"], fields["effort"]) if value)
+                level = f" ({level})" if level else ""
+                if busy:
+                    notice = (f"{what} {LABELS[target]} сейчас занят: {busy}. Запрос ждёт в очереди связанного чата{level} ⇄ "
+                              f"и уйдёт, когда {LABELS[target]} освободится.")
+                else:
+                    notice = f"{what} Запрос автоматически повторён в {LABELS[target]}{level} — связанный чат ⇄."
+        except Exception as exc:
+            LOG.error("%s", self.store.redactor.redact_text(f"Сбой автоповтора после отказа ({type(exc).__name__})."))
+            detail = str(exc) if isinstance(exc, ApiError) else type(exc).__name__
+            notice, started = f"{what} Автоповтор в {LABELS[target]} не выполнен: {detail}.", None
+        if queued:
+            notice += f" Сообщения из очереди этого чата ({queued}) не перенесены."
+        try:
+            with self.store.transaction():
+                row = self.store.db.execute("SELECT deleted_at FROM sessions WHERE id=?", (session_id,)).fetchone()
+                if row is None or row["deleted_at"]:
+                    return
+                self.store.message(session_id, "system", notice, kind="notice")
+                self.store.event(session_id, turn.id, "notice", {"message": notice})
+                self.store.event(session_id, turn.id, "refusal_fallback",
+                                 {"message": notice, "category": refused.category, **(started or {})})
+                if started:
+                    # The linked chat carries the request on; the source error needs no reaction.
+                    self.store.patch(session_id, {"attention_dismissed_at": stamp(),
+                                                  "attention_dismissed_event_id": self.store.session(session_id)["last_event_id"]})
+        except Exception as exc:
+            LOG.error("%s", self.store.redactor.redact_text(f"Сбой записи автоповтора ({type(exc).__name__})."))
+
+    def wake_reroutes(self):
+        with self.reroute_wake:
+            self.reroute_epoch += 1
+            self.reroute_wake.notify_all()
+
+    def wait_for_target(self, session_id, queue_id, *, immediate=False):
+        with self.reroute_wake:
+            epoch = self.reroute_epoch
+        thread = threading.Thread(target=self._wait_for_target, args=(session_id, queue_id, epoch, immediate),
+                                  name="gateway-reroute-wait", daemon=True)
+        with self.store.changed:
+            if self.closed:
+                return
+            self.waiters.add(thread)
+        thread.start()
+
+    def resume_reroutes(self):
+        """After a gateway restart keep waiting for Kimi for the reroutes still queued."""
+        with self.store.changed:
+            rows = self.store.db.execute("SELECT session_id,id FROM queued_messages WHERE substr(id,1,?)=?",
+                                         (len(REROUTE_QUEUE), REROUTE_QUEUE)).fetchall()
+        for row in rows:
+            self.wait_for_target(row["session_id"], row["id"], immediate=True)
+
+    def _release_reroute_queue(self, session_id, queue_id, notice):
+        """Hand a queued reroute over to manual send so a gateway restart will not re-arm it."""
+        with self.store.transaction():
+            if self.closed:
+                return
+            row = self.store.queue_row(session_id, queue_id=queue_id)
+            session = self.store.db.execute("SELECT deleted_at FROM sessions WHERE id=?", (session_id,)).fetchone()
+            if row is None or session is None or session["deleted_at"]:
+                return
+            self.store.db.execute("UPDATE queued_messages SET id=? WHERE session_id=? AND id=?",
+                                  (identifier("q_"), session_id, queue_id))
+            self.store.queue_event(session_id)
+            self.store.message(session_id, "system", notice, kind="notice")
+            self.store.event(session_id, "", "notice", {"message": notice})
+
+    def _wait_for_target(self, session_id, queue_id, epoch, immediate=False):
+        """Start a request queued by a reroute once Kimi is free. The wait ends when the owner sends or deletes
+        the queued message, deletes the chat, or the gateway stops; Kimi gets the exact payload shown in the queue."""
+        deadline = time.monotonic() + REROUTE_WAIT
+        first = True
+        try:
+            while True:
+                if first and immediate:
+                    first = False
+                else:
+                    first = False
+                    with self.reroute_wake:
+                        if not self.closed and self.reroute_epoch == epoch:
+                            self.reroute_wake.wait_for(
+                                lambda: self.closed or self.reroute_epoch != epoch,
+                                timeout=REROUTE_POLL,
+                            )
+                        epoch = self.reroute_epoch
+                with self.store.changed:
+                    if self.closed:
+                        return
+                    row = self.store.queue_row(session_id, queue_id=queue_id)
+                    session = self.store.db.execute("SELECT status,deleted_at FROM sessions WHERE id=?",
+                                                    (session_id,)).fetchone()
+                    if row is None or session is None or session["deleted_at"]:
+                        return
+                    waiting = (session["status"] in ACTIVE or session_id in self.turns
+                               or session_id in self.immediate or session_id in self.deleting)
+                    data = {"idempotency_key": row["idempotency_key"], "text": row["text"],
+                            "attachments": json.loads(row["attachments"])}
+                if waiting or self.catalog.busy_reason(KIMI_PROVIDER):
+                    if time.monotonic() > deadline:
+                        notice = (f"{LABELS[KIMI_PROVIDER]} не освободился за {int(REROUTE_WAIT // 3600)} ч. "
+                                  "Запрос остался в очереди этого чата: отправьте его сами.")
+                        self._release_reroute_queue(session_id, queue_id, notice)
+                        return
+                    continue
+                try:
+                    self._start(session_id, data, hashed=True, queue_id=queue_id)
+                    return
+                except ApiError as exc:
+                    if exc.status == 409:
+                        if time.monotonic() > deadline:
+                            notice = (f"{LABELS[KIMI_PROVIDER]} не освободился за {int(REROUTE_WAIT // 3600)} ч. "
+                                      "Запрос остался в очереди этого чата: отправьте его сами.")
+                            self._release_reroute_queue(session_id, queue_id, notice)
+                            return
+                        continue
+                    if not self.closed:
+                        detail = str(exc).rstrip(".")
+                        notice = (f"Автозапуск в {LABELS[KIMI_PROVIDER]} остановлен: {detail}. "
+                                  "Запрос остался в очереди этого чата: отправьте его сами.")
+                        self._release_reroute_queue(session_id, queue_id, notice)
+                    return
+        except Exception as exc:
+            if not self.closed:
+                LOG.error("%s", self.store.redactor.redact_text(f"Сбой ожидания Kimi для автоповтора ({type(exc).__name__})."))
+        finally:
+            with self.store.changed:
+                self.waiters.discard(threading.current_thread())
 
     def close_acp(self, session_id):
         client = self.acp.pop(session_id, None)
@@ -712,5 +992,9 @@ class Manager:
             for turn in turns:
                 turn.cancelled.set()
             self.store.changed.notify_all()
+            waiters = list(self.waiters)
+        self.wake_reroutes()
         for turn in turns:
             turn.thread.join(timeout=10)
+        for thread in waiters:
+            thread.join(timeout=2)

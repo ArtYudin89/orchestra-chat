@@ -33,7 +33,7 @@ TICKET_TTL = 30
 KEEPALIVE = 15
 GLOBAL_STREAM = "/api/events"
 MAX_BODY = 2 * 1024 * 1024
-SESSION_PATH = re.compile(r"/api/sessions/(s_[a-f0-9]{32})(?:/([a-z-]+)(?:/(q_[a-f0-9]{16,32})(/send-now)?)?)?\Z")
+SESSION_PATH = re.compile(r"/api/sessions/(s_[a-f0-9]{32})(?:/([a-z-]+)(?:/(q_(?:reroute_t_)?[a-f0-9]{16,32})(/send-now)?)?)?\Z")
 HISTORY_PATH = re.compile(r"/api/history/([^/]+)/([^/]+)(/open)?\Z")
 WEBVIEW = re.compile(r"vscode-webview://[a-zA-Z0-9][a-zA-Z0-9._-]*\Z")
 LOG = logging.getLogger("gateway")
@@ -99,6 +99,7 @@ class Gateway:
         except ProviderBusy:
             raise RuntimeError("Папка данных уже используется другим шлюзом.") from None
         self.store = None
+        self.manager = None
         try:
             self.token = read_or_create_token(data_dir)
             self.bearer = ("Bearer " + self.token).encode("ascii")
@@ -114,7 +115,10 @@ class Gateway:
             self.quotas = Quotas(local, quota_factory)
             self.tickets = Tickets()
             clean_droid_settings()
+            self.manager.resume_reroutes()
         except BaseException:
+            if self.manager:
+                self.manager.stop()
             if self.store:
                 self.store.close()
             self.state_lock.release("gateway", self.instance)

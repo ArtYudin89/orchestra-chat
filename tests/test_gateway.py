@@ -22,7 +22,7 @@ from gateway import standalone
 from gateway.acp_client import AcpClient, PERMISSION_TIMEOUT_ENV, permission_timeout, read_only_mcp
 from gateway.catalog import Catalog, load_peer
 from gateway.history import History, peer_prompt
-from gateway.locks import ProviderBusy, ProviderLocks, clean_droid_settings, pid_alive
+from gateway.locks import ProviderBusy, ProviderLocks, clean_droid_settings, kimi_busy, pid_alive
 from gateway.peer_tree import Candidate, PeerTree, infer_peer_parent
 from gateway.redact import Redactor
 from gateway.server import GatewayServer, Tickets, read_or_create_token
@@ -96,6 +96,17 @@ if role == "codex":
     def item(method, kind, ident, **fields):
         event(method, turnId=tid, item={"type": kind, "id": ident, **fields})
     def finish(prompt):
+        if prompt.startswith(("Cyber refusal", "Bio refusal")):
+            if prompt.startswith("Cyber refusal after work"):
+                item("item/completed", "commandExecution", "item_w", command="python patch.py",
+                     status="completed", aggregatedOutput="patched")
+                item("item/started", "commandExecution", "item_p", command="python check.py", status="inProgress")
+                item("item/completed", "agentMessage", "item_t", text="Изменил patch.py")
+            info = "cyberPolicy" if prompt.startswith("Cyber") else "bioPolicy"
+            error = {"message": "Request blocked (" + info + ")", "codexErrorInfo": info}
+            event("error", turnId=tid, willRetry=False, error=error)
+            event("turn/completed", turn={"id": tid, "status": "failed", "error": error})
+            return
         item("item/completed", "agentMessage", "item_2",
              text="Ответ " + prompt + " private-fake-pult-value sk-example_fake_secret_123456789")
         if prompt == "Test paragraphs":
@@ -250,6 +261,9 @@ elif role == "kimi":
         {"type": "select", "id": "model", "currentValue": "other",
          "options": [{"value": "other"}, {"value": "kimi-code/k3.1-pro"}]},
     ]
+    if (root / "kimi-thinking").exists():
+        options.append({"type": "select", "id": "thinking", "currentValue": "high",
+                        "options": [{"value": "low"}, {"value": "high"}, {"value": "max"}]})
     for line in sys.stdin:
         req = json.loads(line)
         method, params = req["method"], req["params"]
@@ -399,6 +413,380 @@ def wait_for(condition, timeout=7):
 
 
 class GatewayTests(unittest.TestCase):
+    def test_final_messages_normalize_unconfirmed_tool_outcomes(self):
+        from gateway.process import ClientError
+
+        started = threading.Event()
+
+        def fake(command, env, session, turn, prompt):
+            turn.emit_delta("text_delta", "Fixture answer")
+            turn.emit_tool("bg", "Background", "in_progress", {"run_in_background": True}, "started")
+            turn.emit_tool("pending", "Waiting", "pending", None, None)
+            turn.emit_tool("done", "Finished", "completed", None, "result")
+            turn.emit_tool("failed", "Failed", "failed", None, "error detail")
+            if "cancelled" in prompt:
+                started.set()
+                turn.cancelled.wait(5)
+            if "failure" in prompt:
+                raise ClientError("fixture failure")
+
+        with patch.dict("gateway.manager.PRINT_CLIENTS", {"codex": fake}):
+            for prompt, status, reason in (
+                ("finish normally", "idle", "end_turn"),
+                ("failure", "error", "error"),
+                ("cancelled", "stopped", "cancelled"),
+            ):
+                with self.subTest(reason=reason):
+                    route = self.create()
+                    self.assertEqual(self.send(route, prompt, reason)[0], 202)
+                    if reason == "cancelled":
+                        self.assertTrue(started.wait(3))
+                        self.assertEqual(self.api("POST", route + "/interrupt")[0], 200)
+                    detail = self.status(route, status)
+                    tools = detail["messages"][-1]["tools"]
+                    self.assertEqual([tool["status"] for tool in tools],
+                                     ["incomplete", "incomplete", "completed", "failed"])
+                    self.assertEqual(json.loads(tools[0]["input"]), {"run_in_background": True})
+                    self.assertEqual([tool["output"] for tool in tools],
+                                     ["started", "", "result", "error detail"])
+                    events = self.events(route)
+                    issued = [event["payload"]["status"] for event in events if event["type"] == "tool_call"]
+                    self.assertEqual(issued, ["in_progress", "pending", "completed", "failed"])
+                    terminal = [event for event in events if event["type"] == "turn_done"]
+                    self.assertEqual([event["payload"]["stop_reason"] for event in terminal], [reason])
+
+    def test_codex_cyber_refusal_repeats_the_request_in_a_linked_kimi_chat(self):
+        (self.root / "kimi-thinking").write_text("", encoding="utf-8")
+        config = self.root / ".kimi-code/config.toml"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text('[models."kimi-code/k3.1-pro"]\nsupport_efforts = ["low", "high", "max"]\n', encoding="utf-8")
+        route = self.create(task_key="INF-118", title="Разбор Rangers.exe")
+        self.assertEqual(self.send(route, "Earlier context")[0], 202)
+        self.status(route, "idle")
+        request = "Cyber refusal: разбери функцию " + REGEX_SECRET
+        attachments = [{"type": "file", "path": "notes.txt", "selection": "фрагмент"}]
+        self.assertEqual(self.send(route, request, "refused", attachments=attachments)[0], 202)
+        fallback = wait_for(lambda: [e["payload"] for e in self.events(route) if e["type"] == "refusal_fallback"])
+        kimi = wait_for(lambda: self.fixture("kimi-args.json"))
+        source = self.status(route, "error")
+        source_id = source["session"]["id"]
+        self.assertEqual(len(fallback), 1)
+        target_id = fallback[0]["session_id"]
+        self.assertEqual((fallback[0]["provider"], fallback[0]["model"], fallback[0]["effort"], fallback[0]["category"]),
+                         ("kimi", "kimi-code/k3.1-pro", "max", "cyberPolicy"))
+        self.assertEqual([m["role"] for m in source["messages"][-3:]], ["user", "system", "system"])
+        self.assertIn("Request blocked (cyberPolicy)", source["messages"][-2]["text"])
+        self.assertEqual(source["messages"][-1]["text"], fallback[0]["message"])
+        self.assertIn("повторён в Kimi", fallback[0]["message"])
+        # Reopening the chat restores the notice; the request went on, so the error needs no attention.
+        self.assertEqual(source["refusal_fallback"], fallback[0])
+        self.assertTrue(source["session"]["attention_dismissed_at"])
+        self.assertEqual(source["session"]["attention_dismissed_event_id"], source["session"]["last_event_id"])
+
+        result = self.status("/api/sessions/" + target_id, "idle")
+        target = result["session"]
+        self.assertEqual((target["provider"], target["model"], target["effort"], target["mode"]),
+                         ("kimi", "kimi-code/k3.1-pro", "max", "default"))
+        self.assertEqual((target["parent_session_id"], target["link_kind"], target["task_key"], target["title"]),
+                         (source_id, "handoff", "INF-118", "Разбор Rangers.exe"))
+        self.assertEqual(target["parent_native_key"], "codex:" + NATIVE)
+        self.assertEqual([m["role"] for m in result["messages"]], ["system", "user", "assistant"])
+        self.assertNotIn("cyberPolicy", result["messages"][0]["text"])
+        self.assertIn("Earlier context", result["messages"][0]["text"])
+        self.assertEqual(result["messages"][2]["text"], "Kimi answer")
+        prompt = kimi["prompt"]
+        self.assertTrue(prompt.startswith("Контекст предыдущей сессии:\nЗапрос перенесён из чата Codex."))
+        self.assertNotIn("cyberPolicy", prompt)
+        self.assertNotIn("фильтр", prompt)
+        self.assertIn("Earlier context", prompt)
+        # The repeated request is the original one, not the redacted copy stored in the chat.
+        self.assertTrue(prompt.endswith("Текущий запрос:\n" + request + "\n\nПриложенный контекст:\nnotes.txt\nфрагмент"))
+        self.assertNotIn("Cyber refusal", prompt.split("Текущий запрос:")[0])
+        self.assertIn("max", [option["currentValue"] for option in kimi["options"]])
+        listed = {row["id"] for row in self.api("GET", "/api/sessions")[1]["sessions"]}
+        self.assertEqual(listed, {source_id, target_id})
+
+        # A second refusal in the same chat: verdicts of earlier turns stay out of Kimi's request.
+        (self.root / "kimi-args.json").unlink()
+        self.assertEqual(self.send(route, "Cyber refusal again", "refused-2")[0], 202)
+        second = wait_for(lambda: [e["payload"] for e in self.events(route) if e["type"] == "refusal_fallback"][1:])
+        again = wait_for(lambda: self.fixture("kimi-args.json"))["prompt"]
+        self.assertIn("Earlier context", again)
+        self.assertNotIn("cyberPolicy", again)
+        self.assertNotIn("фильтр", again)
+        self.assertNotIn("Request blocked", again)
+        second_id = second[0]["session_id"]
+        self.status("/api/sessions/" + second_id, "idle")
+        # The notice survives a deleted Kimi chat, without a dead link.
+        self.assertEqual(self.api("DELETE", "/api/sessions/" + second_id)[0], 200)
+        restored = self.detail(route)["refusal_fallback"]
+        self.assertNotIn("session_id", restored)
+        self.assertTrue(restored["target_removed"])
+
+    def test_codex_refusal_is_not_rerouted_for_other_filters(self):
+        route = self.create()
+        self.assertEqual(self.send(route, "Bio refusal")[0], 202)
+        detail = self.status(route, "error")
+        self.assertIn("Request blocked (bioPolicy)", detail["messages"][-1]["text"])
+        self.assertFalse([e for e in self.events(route) if e["type"] == "refusal_fallback"])
+        self.assertIsNone(detail["refusal_fallback"])
+        self.assertEqual(len(self.api("GET", "/api/sessions")[1]["sessions"]), 1)
+
+    def busy_kimi(self):
+        locks = self.root / ".kimi-code/locks/sessions"
+        locks.mkdir(parents=True, exist_ok=True)
+        lock = locks / "native.lock"
+        lock.write_text(json.dumps({"pid": os.getpid()}), encoding="utf-8")
+        return lock
+
+    def test_codex_refusal_waits_in_the_kimi_queue_while_kimi_is_busy(self):
+        lock = self.busy_kimi()
+        route = self.create()
+        request = "Cyber refusal: queued " + REGEX_SECRET
+        with patch("gateway.manager.REROUTE_POLL", 0.05):
+            self.assertEqual(self.send(route, request)[0], 202)
+            fallback = wait_for(lambda: [e["payload"] for e in self.events(route) if e["type"] == "refusal_fallback"])
+            target_route = "/api/sessions/" + fallback[0]["session_id"]
+            self.assertTrue(fallback[0]["queued"])
+            self.assertIn("сейчас занят: Активна нативная сессия Kimi", fallback[0]["message"])
+            self.assertIn("ждёт в очереди связанного чата", fallback[0]["message"])
+            source = self.status(route, "error")
+            self.assertEqual(source["refusal_fallback"], fallback[0])
+            self.assertTrue(source["session"]["attention_dismissed_at"])
+            waiting = self.detail(target_route)
+            self.assertEqual(waiting["session"]["status"], "idle")
+            self.assertEqual(len(waiting["queued_messages"]), 1)
+            self.assertNotIn(REGEX_SECRET, waiting["queued_messages"][0]["text"])
+            time.sleep(.3)
+            self.assertIsNone(self.fixture("kimi-args.json"))
+
+            lock.unlink()
+            kimi = wait_for(lambda: self.fixture("kimi-args.json"))
+            result = self.status(target_route, "idle")
+        self.assertEqual(result["queued_messages"], [])
+        self.assertEqual([m["role"] for m in result["messages"]], ["system", "user", "assistant"])
+        # Kimi receives the exact redacted payload visible in the queue (consistent with manual send and restart).
+        self.assertNotIn(REGEX_SECRET, kimi["prompt"])
+        self.assertTrue(kimi["prompt"].endswith("Текущий запрос:\n" + waiting["queued_messages"][0]["text"]))
+
+    def test_queued_reroute_can_be_deleted_via_http_and_never_starts(self):
+        lock = self.busy_kimi()
+        route = self.create()
+        with patch("gateway.manager.REROUTE_POLL", 0.05):
+            self.assertEqual(self.send(route, "Cyber refusal: cancel me")[0], 202)
+            fallback = wait_for(lambda: [e["payload"] for e in self.events(route) if e["type"] == "refusal_fallback"])
+            target_route = "/api/sessions/" + fallback[0]["session_id"]
+            queue_id = self.detail(target_route)["queued_messages"][0]["id"]
+            self.assertTrue(queue_id.startswith("q_reroute_t_"))
+            status, body, _ = self.api("DELETE", f"{target_route}/queue/{queue_id}")
+            self.assertEqual(status, 200)
+            self.assertEqual(body["queue"], [])
+            lock.unlink()
+            time.sleep(.25)
+            self.assertIsNone(self.fixture("kimi-args.json"))
+        self.assertEqual(self.detail(target_route)["queued_messages"], [])
+
+    def test_queued_reroute_send_now_via_http_starts_once(self):
+        lock = self.busy_kimi()
+        route = self.create()
+        starts = []
+        orig_start = self.server.app.manager._start
+
+        def count_start(session_id, *args, **kwargs):
+            result = orig_start(session_id, *args, **kwargs)
+            if session_id == target_id and result[0] == 202:
+                starts.append(session_id)
+            return result
+
+        with patch("gateway.manager.REROUTE_POLL", 0.05):
+            self.assertEqual(self.send(route, "Cyber refusal: send now")[0], 202)
+            fallback = wait_for(lambda: [e["payload"] for e in self.events(route) if e["type"] == "refusal_fallback"])
+            target_id = fallback[0]["session_id"]
+            target_route = "/api/sessions/" + target_id
+            queue_id = self.detail(target_route)["queued_messages"][0]["id"]
+            with patch.object(self.server.app.manager, "_start", count_start):
+                lock.unlink()
+                status, _, _ = self.api("POST", f"{target_route}/queue/{queue_id}/send-now", {})
+                self.assertIn(status, (202, 409))
+                kimi = wait_for(lambda: self.fixture("kimi-args.json"))
+                self.status(target_route, "idle")
+                time.sleep(.2)
+        self.assertEqual(len(starts), 1)
+        self.assertTrue(kimi["prompt"].endswith("Текущий запрос:\nCyber refusal: send now"))
+
+    def test_queued_reroute_timeout_hands_over_to_manual_and_preserves_context(self):
+        lock = self.busy_kimi()
+        route = self.create()
+        with patch("gateway.manager.REROUTE_POLL", 0.02), patch("gateway.manager.REROUTE_WAIT", 0.05):
+            self.assertEqual(self.send(route, "Cyber refusal after work")[0], 202)
+            fallback = wait_for(lambda: [e["payload"] for e in self.events(route) if e["type"] == "refusal_fallback"])
+            target_route = "/api/sessions/" + fallback[0]["session_id"]
+            notice = wait_for(lambda: [e["payload"] for e in self.events(target_route) if e["type"] == "notice"])
+        self.assertIn("не освободился", notice[0]["message"])
+        queued = self.detail(target_route)["queued_messages"]
+        self.assertEqual(len(queued), 1)
+        manual_id = queued[0]["id"]
+        self.assertFalse(manual_id.startswith("q_reroute_"))
+        # Restarting after timeout must not re-arm automatic delivery.
+        self.stop_server()
+        lock.unlink()
+        with patch("gateway.manager.REROUTE_POLL", 0.05):
+            self.start_server()
+            time.sleep(.2)
+            self.assertIsNone(self.fixture("kimi-args.json"))
+            # Manual send-now works and still receives Codex's handoff context (not the timeout notice).
+            self.assertEqual(self.api("POST", f"{target_route}/queue/{manual_id}/send-now", {})[0], 202)
+            prompt = wait_for(lambda: self.fixture("kimi-args.json"))["prompt"]
+            self.status(target_route, "idle")
+        self.assertIn("Запрос перенесён из чата Codex.", prompt)
+        self.assertIn("python patch.py", prompt)
+        self.assertIn("Изменил patch.py", prompt)
+        self.assertNotIn("не освободился", prompt)
+
+    def test_queued_reroute_non_409_error_notifies_and_hands_over_to_manual(self):
+        lock = self.busy_kimi()
+        route = self.create()
+        manager = self.server.app.manager
+        orig_command = manager.catalog.command
+
+        def missing_kimi(provider):
+            return None if provider == "kimi" else orig_command(provider)
+
+        with patch("gateway.manager.REROUTE_POLL", 0.05):
+            self.assertEqual(self.send(route, "Cyber refusal: cli gone")[0], 202)
+            fallback = wait_for(lambda: [e["payload"] for e in self.events(route) if e["type"] == "refusal_fallback"])
+            target_route = "/api/sessions/" + fallback[0]["session_id"]
+            with patch.object(manager.catalog, "command", missing_kimi):
+                lock.unlink()
+                notice = wait_for(lambda: [e["payload"] for e in self.events(target_route) if e["type"] == "notice"])
+        self.assertIn("Автозапуск в Kimi остановлен", notice[0]["message"])
+        self.assertIn("CLI провайдера недоступен", notice[0]["message"])
+        queued = self.detail(target_route)["queued_messages"]
+        self.assertEqual(len(queued), 1)
+        manual_id = queued[0]["id"]
+        self.assertFalse(manual_id.startswith("q_reroute_"))
+        self.assertEqual(self.api("POST", f"{target_route}/queue/{manual_id}/send-now", {})[0], 202)
+        prompt = wait_for(lambda: self.fixture("kimi-args.json"))["prompt"]
+        self.status(target_route, "idle")
+        self.assertIn("Запрос перенесён из чата Codex.", prompt)
+        self.assertNotIn("Автозапуск в Kimi остановлен", prompt)
+
+    def test_kimi_busy_at_start_queues_the_request(self):
+        route = self.create()
+        manager = self.server.app.manager
+        checks = []
+
+        def busy(client):
+            checks.append(client)
+            return "" if len(checks) == 1 else "Провайдер занят активным ходом."
+
+        with patch.object(manager.catalog, "busy_reason", busy):
+            self.assertEqual(self.send(route, "Cyber refusal")[0], 202)
+            fallback = wait_for(lambda: [e["payload"] for e in self.events(route) if e["type"] == "refusal_fallback"])
+        self.assertEqual(checks[:2], ["kimi", "kimi"])
+        self.assertTrue(fallback[0]["queued"])
+        self.assertIn("сейчас занят: Провайдер занят активным ходом", fallback[0]["message"])
+        target = self.detail("/api/sessions/" + fallback[0]["session_id"])
+        self.assertEqual(len(target["queued_messages"]), 1)
+        self.assertIsNone(self.fixture("kimi-args.json"))
+
+    def test_queued_reroute_survives_a_gateway_restart(self):
+        lock = self.busy_kimi()
+        route = self.create()
+        with patch("gateway.manager.REROUTE_POLL", 0.05):
+            self.assertEqual(self.send(route, "Cyber refusal: after restart")[0], 202)
+            fallback = wait_for(lambda: [e["payload"] for e in self.events(route) if e["type"] == "refusal_fallback"])
+            self.stop_server()
+            lock.unlink()
+            self.start_server()
+            kimi = wait_for(lambda: self.fixture("kimi-args.json"))
+            result = self.status("/api/sessions/" + fallback[0]["session_id"], "idle")
+        self.assertEqual(result["queued_messages"], [])
+        self.assertTrue(kimi["prompt"].endswith("Текущий запрос:\nCyber refusal: after restart"))
+
+    def test_codex_refusal_leaves_no_empty_kimi_chat_when_kimi_fails_to_start(self):
+        route = self.create()
+        manager = self.server.app.manager
+        command, calls, registered = manager.catalog.command, [], []
+        reroute = manager.reroute_refusal
+
+        def flaky(provider):
+            if provider == "kimi":
+                calls.append(provider)
+                if len(calls) > 1:
+                    return None
+            return command(provider)
+
+        def spy(source, turn, refused):
+            registered.append(manager.turns.get(source["id"]) is turn)
+            return reroute(source, turn, refused)
+
+        with patch.object(manager.catalog, "command", flaky), patch.object(manager, "reroute_refusal", spy):
+            self.assertEqual(self.send(route, "Cyber refusal")[0], 202)
+            fallback = wait_for(lambda: [e["payload"] for e in self.events(route) if e["type"] == "refusal_fallback"])
+        detail = self.status(route, "error")
+        # Delete, immediate send and shutdown see the refused turn until its reroute ends.
+        self.assertEqual(registered, [True])
+        self.assertNotIn(detail["session"]["id"], manager.turns)
+        self.assertNotIn("session_id", fallback[0])
+        self.assertIn("не выполнен: CLI провайдера недоступен", fallback[0]["message"])
+        self.assertEqual(detail["session"]["attention_dismissed_at"], "")
+        self.assertEqual([row["id"] for row in self.api("GET", "/api/sessions")[1]["sessions"]], [detail["session"]["id"]])
+        self.assertIsNone(self.fixture("kimi-args.json"))
+
+    def test_reroute_passes_on_what_codex_did_before_the_refusal(self):
+        route = self.create()
+        self.assertEqual(self.send(route, "Cyber refusal after work")[0], 202)
+        wait_for(lambda: [e for e in self.events(route) if e["type"] == "refusal_fallback"])
+        prompt = wait_for(lambda: self.fixture("kimi-args.json"))["prompt"]
+        self.assertIn("Codex успел в этом ходе до остановки", prompt)
+        self.assertRegex(prompt, r"\n- command_execution \(completed\): python patch\.py\n")
+        self.assertRegex(prompt, r"\n- command_execution \(incomplete\): python check\.py\n")
+        self.assertIn("Частичный ответ:\nИзменил patch.py", prompt)
+        self.assertNotIn("cyberPolicy", prompt)
+        self.assertNotIn("patched", prompt)
+
+    def test_refused_turn_cancelled_during_reroute_is_not_rerouted(self):
+        route = self.create()
+        sid = route.split("/")[-1]
+        manager = self.server.app.manager
+
+        def busy(client):
+            # Delete, immediate send or shutdown arrives between the two checks of the reroute.
+            manager.turns[sid].cancelled.set()
+            return ""
+
+        with patch.object(manager.catalog, "busy_reason", busy):
+            self.assertEqual(self.send(route, "Cyber refusal")[0], 202)
+            wait_for(lambda: self.detail(route)["session"]["status"] == "error" and sid not in manager.turns)
+        self.assertFalse([e for e in self.events(route) if e["type"] == "refusal_fallback"])
+        self.assertEqual(len(self.api("GET", "/api/sessions")[1]["sessions"]), 1)
+        self.assertIsNone(self.fixture("kimi-args.json"))
+
+    def test_cancelled_refused_turn_is_not_rerouted(self):
+        from gateway.refusal import SafetyRefusal
+        route = self.create()
+        manager = self.server.app.manager
+        source = self.detail(route)["session"]
+        turn = Mock(id="t_cancelled", cancelled=threading.Event(), request={"text": "x", "attachments": []})
+        turn.cancelled.set()
+        before = self.detail(route)["session"]["last_event_id"]
+        manager.reroute_refusal(source, turn, SafetyRefusal("codex", "cyberPolicy", "blocked"))
+        self.assertEqual(self.detail(route)["session"]["last_event_id"], before)
+        self.assertEqual(len(self.api("GET", "/api/sessions")[1]["sessions"]), 1)
+
+    def test_codex_refusal_categories(self):
+        from gateway.refusal import SafetyRefusal, codex_refusal
+        refusal = codex_refusal({"message": "blocked", "codexErrorInfo": "cyberPolicy"})
+        self.assertIsInstance(refusal, SafetyRefusal)
+        self.assertEqual((refusal.provider, refusal.category, str(refusal)), ("codex", "cyberPolicy", "blocked"))
+        self.assertTrue(str(codex_refusal({"codexErrorInfo": "cyberPolicy"})))
+        for error in ({"codexErrorInfo": "bioPolicy"}, {"codexErrorInfo": "misalignmentPolicyViolation"},
+                      {"codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": 403}}},
+                      {"message": "cyberPolicy"}, None, "cyberPolicy"):
+            with self.subTest(error=error):
+                self.assertIsNone(codex_refusal(error))
+
     def test_queue_fifo_and_redaction(self):
         started, release = threading.Event(), threading.Event()
         prompts = []
@@ -2464,6 +2852,29 @@ class LockTests(unittest.TestCase):
             clean_droid_settings(self.root)
             self.assertFalse(older.exists())
             self.assertTrue(fresh.exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows process creation time check")
+    def test_stale_lock_with_reused_pid_is_not_busy(self):
+        sessions = self.root / "sessions"
+        sessions.mkdir()
+        stale_ts = time.time() - 86400
+        lock = sessions / "session_stale.lock"
+        lock.write_text(
+            json.dumps({"pid": os.getpid(), "startedAt": int(stale_ts * 1000)}),
+            encoding="utf-8",
+        )
+        self.assertFalse(kimi_busy(sessions))
+        lock.write_text(
+            json.dumps({"pid": os.getpid(), "startedAt": int(time.time() * 1000)}),
+            encoding="utf-8",
+        )
+        self.assertTrue(kimi_busy(sessions))
+        locks = ProviderLocks(self.root / "providers")
+        locks.path("kimi").write_text(
+            json.dumps({"pid": os.getpid(), "owner": "old", "provider": "kimi", "created_at": stale_ts}),
+            encoding="utf-8",
+        )
+        self.assertFalse(locks.busy("kimi"))
 
     def test_legacy_session_migration_is_repeatable_and_preserves_data(self):
         path = self.root / "legacy.db"

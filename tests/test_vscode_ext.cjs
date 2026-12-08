@@ -862,9 +862,13 @@ function chatFixture({ sessions = [], items = [], models = [], quotas = [], work
     onHostPush(fn) { fixture.push = fn; },
     notifyStatus(text) { fixture.statuses.push(text); },
     notifyAttention(payload) { fixture.notices.push({ ...payload }); },
-    subscribeGlobalEvents(fn) { fixture.global = fn; return () => {}; },
-    subscribeStream(id, after, emit) {
-      const sub = { id, emit, closed: false };
+    subscribeGlobalEvents(fn) {
+      fixture.global = fn;
+      fixture.globalSubscriptions = (fixture.globalSubscriptions || 0) + 1;
+      return () => {};
+    },
+    subscribeStream(id, after, emit, status) {
+      const sub = { id, emit, status, closed: false };
       fixture.streams.push(sub);
       return () => { sub.closed = true; };
     },
@@ -933,6 +937,82 @@ function chatFixture({ sessions = [], items = [], models = [], quotas = [], work
     .find((b) => b.dataset.confirm === choice).handlers.get("click")(clickEvent());
   return fixture;
 }
+
+test("A completed chat refreshes while another chat changes and a third is removed", async () => {
+  const first = { id: "s_finishing", title: "First", status: "working", last_event_id: 10,
+    updated_at: "2026-12-07T12:10:00Z" };
+  const other = { id: "s_background", title: "Other", status: "idle", last_event_id: 9,
+    updated_at: "2026-12-07T12:09:00Z" };
+  const removed = { id: "s_removed", title: "Removed" };
+  const complete = { ...first, status: "idle", last_event_id: 12, updated_at: "2026-12-07T12:12:00Z" };
+  let reload;
+  const f = chatFixture({ sessions: [first, other, removed], request(_method, route) {
+    if (reload && route.startsWith("/api/sessions?")) return reload.promise;
+  } });
+  await tick();
+  f.global({ type: "snapshot", event_id: 1, payload: { sessions: [...f.stored.values()] } });
+  reload = deferred();
+  const stream = f.streams.find((s) => s.id === first.id);
+  stream.emit({ type: "session_status", event_id: 11, payload: { status: "idle" } });
+  stream.emit({ type: "turn_done", event_id: 12, payload: { stop_reason: "end_turn" } });
+  f.global({ type: "session_updated", event_id: 2, payload: {
+    session: { ...f.stored.get(other.id), status: "working", last_event_id: 13, updated_at: "2026-12-07T12:13:00Z" }
+  } });
+  f.global({ type: "session_deleted", event_id: 3, payload: { session_id: removed.id } });
+  reload.resolve({ sessions: [{ ...f.stored.get(first.id), ...complete }, other, removed] });
+  await tick();
+  assert.equal(f.get("meta-status").textContent, "готов");
+  assert.match(f.row(first.id).children[0].innerHTML, /chat-status ready/);
+  assert.match(f.row(other.id).children[0].innerHTML, /chat-status working/);
+  assert.equal(f.row(removed.id), undefined);
+});
+
+test("A late completion and list reply cannot clear the next queued turn", async () => {
+  const first = { id: "s_queued", title: "Queued", status: "working", last_event_id: 10,
+    updated_at: "2026-12-07T12:10:00Z" };
+  const complete = { ...first, status: "idle", last_event_id: 12, updated_at: "2026-12-07T12:12:00Z" };
+  let reload;
+  const f = chatFixture({ sessions: [first], request(_method, route) {
+    if (reload && route.startsWith("/api/sessions?")) return reload.promise;
+  } });
+  await tick();
+  const session = f.stored.get(first.id);
+  f.global({ type: "snapshot", event_id: 1, payload: { sessions: [{ ...session }] } });
+  const next = { ...session, status: "working", last_event_id: 14, updated_at: "2026-12-07T12:14:00Z" };
+  f.global({ type: "session_updated", event_id: 2, payload: { session: next } });
+  reload = deferred();
+  const stream = f.streams.find((s) => s.id === first.id);
+  stream.emit({ type: "session_status", event_id: 11, payload: { status: "idle" } });
+  assert.equal(f.get("meta-status").textContent, "работает");
+  stream.emit({ type: "turn_done", event_id: 12, payload: { stop_reason: "end_turn" } });
+  assert.equal(f.get("meta-status").textContent, "работает");
+  reload.resolve({ sessions: [complete] });
+  await tick();
+  assert.equal(f.get("meta-status").textContent, "работает");
+  assert.match(f.row(first.id).children[0].innerHTML, /chat-status working/);
+});
+
+test("Returning to a hidden chat window reloads a snapshot after a missed status", async () => {
+  const first = { id: "s_focus", title: "Focus", status: "working", last_event_id: 10,
+    updated_at: "2026-12-07T12:10:00Z" };
+  const firstWindow = chatFixture({ sessions: [first] });
+  const secondWindow = chatFixture({ sessions: [first] });
+  const snapshot = (f, event_id, session) => f.global({
+    type: "snapshot", event_id, payload: { sessions: [session] }
+  });
+  await tick();
+  for (const f of [firstWindow, secondWindow]) snapshot(f, 1, { ...f.stored.get(first.id) });
+  secondWindow.push("visibility", { visible: false });
+  const complete = { ...first, status: "idle", last_event_id: 12, updated_at: "2026-12-07T12:12:00Z" };
+  firstWindow.global({ type: "session_updated", event_id: 2, payload: { session: complete } });
+  assert.match(firstWindow.row(first.id).children[0].innerHTML, /chat-status ready/);
+  assert.match(secondWindow.row(first.id).children[0].innerHTML, /chat-status working/);
+  secondWindow.push("visibility", { visible: true });
+  assert.equal(secondWindow.globalSubscriptions, 2);
+  snapshot(secondWindow, 2, complete);
+  assert.equal(secondWindow.get("meta-status").textContent, "готов");
+  assert.match(secondWindow.row(first.id).children[0].innerHTML, /chat-status ready/);
+});
 
 test("Late gateway and native history replies cannot replace the next chat or a new draft", async () => {
   const waiting = new Map();
@@ -1709,6 +1789,130 @@ test("Completed replies copy original Markdown, collapse long bodies and retry t
   assert.deepEqual(posts.map((p) => [p.body.text, p.body.attachments[0].path]), [["Ещё раз", attachments[0].path], ["Ещё раз", attachments[0].path]]);
   assert.notEqual(posts[0].body.idempotency_key, posts[1].body.idempotency_key);
   assert.equal(editor.value, "Мой черновик");
+});
+
+test("A safety refusal rerouted by the gateway offers to open the linked Kimi chat", async () => {
+  const models = ["codex", "kimi"].map((provider) => ({ provider, available: true, supported: true, models: [] }));
+  const f = chatFixture({ sessions: [{ id: "source", status: "working" }], models });
+  await tick();
+  const banner = f.get("banner");
+  const stream = f.streams[0];
+  const message = "Codex остановил ход фильтром кибербезопасности (cyberPolicy). Запрос автоматически повторён в Kimi.";
+  stream.emit({ type: "error", payload: { message: "Request blocked (cyberPolicy)" } });
+  stream.emit({ type: "turn_done", payload: { stop_reason: "error", message_id: 2, system_message: "" } });
+  assert.match(banner.className, /error/);
+  stream.emit({ type: "notice", payload: { message } });
+  stream.emit({ type: "refusal_fallback", payload: { message, category: "cyberPolicy", session_id: "kimi-chat",
+    provider: "kimi", model: "kimi-code/k3.1-pro", effort: "max" } });
+  assert.equal(banner.hidden, false);
+  assert.doesNotMatch(banner.className, /error/);
+  assert.match(banner.textContent, /повторён в Kimi/);
+  const open = banner.querySelector(".refusal-fallback");
+  assert.equal(open.textContent, "Открыть чат Kimi");
+  const target = { id: "kimi-chat", status: "working", provider: "kimi", mode: "default" };
+  f.stored.set(target.id, target);
+  await open.handlers.get("click")(clickEvent());
+  await tick();
+  assert.equal(f.streams.at(-1).id, target.id);
+  assert.equal(f.get("sel-provider").value, "kimi");
+
+  const failed = chatFixture({ sessions: [{ id: "other", status: "working" }], models });
+  await tick();
+  failed.streams[0].emit({ type: "refusal_fallback", payload: {
+    message: "Автоповтор в Kimi не выполнен: Активна нативная сессия Kimi.", category: "cyberPolicy" } });
+  assert.match(failed.get("banner").className, /error/);
+  assert.equal(failed.get("banner").querySelector(".refusal-fallback"), null);
+});
+
+test("Reopening or reconnecting a rerouted chat keeps the link to the Kimi chat", async () => {
+  const models = ["codex", "kimi"].map((provider) => ({ provider, available: true, supported: true, models: [] }));
+  const fallback = { message: "Codex остановил ход фильтром кибербезопасности (cyberPolicy). Запрос автоматически повторён в Kimi.",
+    category: "cyberPolicy", session_id: "kimi-chat", provider: "kimi", model: "kimi-code/k3.1-pro", effort: "max" };
+  const f = chatFixture({ sessions: [{ id: "source", status: "error" }], models, request(method, route) {
+    if (method !== "GET" || route.split("?")[0] !== "/api/sessions/source") return undefined;
+    return { session: { id: "source", provider: "codex", status: "error", mode: "default" },
+      messages: [{ id: 1, role: "user", text: "q" }], last_error: "Request blocked (cyberPolicy)", refusal_fallback: fallback };
+  } });
+  await tick();
+  const banner = f.get("banner");
+  const stream = f.streams.at(-1);
+  assert.equal(stream.id, "source");
+  assert.doesNotMatch(banner.className, /error/);
+  assert.match(banner.textContent, /повторён в Kimi/);
+  assert.equal(banner.querySelector(".refusal-fallback").textContent, "Открыть чат Kimi");
+  stream.status("connected");
+  assert.equal(banner.querySelector(".refusal-fallback").textContent, "Открыть чат Kimi");
+  assert.doesNotMatch(banner.textContent, /Request blocked/);
+
+  // A later turn that fails for another reason shows its own error, also after reconnecting.
+  // (The fake element keeps children when textContent is set, so count added buttons.)
+  const links = () => banner.children.filter((child) => /refusal-fallback/.test(child.className)).length;
+  const before = links();
+  stream.emit({ type: "turn_done", payload: { stop_reason: "error", message_id: 3, system_message: "Другая ошибка" } });
+  stream.status("connected");
+  assert.match(banner.className, /error/);
+  assert.match(banner.textContent, /Другая ошибка/);
+  assert.equal(links(), before);
+});
+
+test("A rerouted chat offers no retry in Codex, also when the Kimi chat was deleted", async () => {
+  const models = ["codex", "kimi"].map((provider) => ({ provider, available: true, supported: true, models: [] }));
+  const messages = [{ id: 1, role: "user", text: "q" }, { id: 2, role: "system", text: "Request blocked (cyberPolicy)" },
+    { id: 3, role: "system", text: "Запрос автоматически повторён в Kimi." }];
+  for (const fallback of [{ session_id: "kimi-chat", provider: "kimi" }, { target_removed: true }]) {
+    const f = chatFixture({ sessions: [{ id: "source", status: "error" }], models, request(method, route) {
+      if (method !== "GET" || route.split("?")[0] !== "/api/sessions/source") return undefined;
+      return { session: { id: "source", provider: "codex", status: "error", mode: "default" }, messages,
+        last_error: "Request blocked (cyberPolicy)",
+        refusal_fallback: { message: "Запрос автоматически повторён в Kimi.", category: "cyberPolicy", ...fallback } };
+    } });
+    await tick();
+    const banner = f.get("banner");
+    assert.doesNotMatch(banner.className, /error/);
+    assert.equal(banner.querySelector(".retry-btn"), null);
+    assert.equal(f.get("timeline").querySelector(".retry-btn").hidden, true);
+    assert.equal(Boolean(banner.querySelector(".refusal-fallback")), Boolean(fallback.session_id));
+  }
+});
+
+test("Completed turns keep unknown tool outcomes without showing ongoing work", async () => {
+  const session = { id: "tool-outcomes", provider: "kimi", status: "idle" };
+  const tools = [
+    { call_id: "bg", name: "Background", status: "in_progress" },
+    { call_id: "pending", name: "Waiting", status: "pending" },
+    { call_id: "done", name: "Finished", status: "completed" },
+    { call_id: "failed", name: "Failed", status: "failed" },
+  ];
+  const frames = [];
+  const f = chatFixture({ sessions: [session], runtime: { requestAnimationFrame: (fn) => frames.push(fn) },
+    request(_method, route) {
+      if (route !== "/api/sessions/tool-outcomes") return;
+      return { session, messages: [{ id: 1, role: "assistant", text: "Сохранённый ответ",
+        tools: [...tools, { call_id: "legacy", name: "Legacy" },
+          { call_id: "closed", name: "Closed", status: "incomplete" }] }] };
+    }
+  });
+  await tick();
+  const timeline = f.get("timeline");
+  const saved = timeline.children.at(-1).innerHTML;
+
+  const emit = (type, payload) => f.streams[0].emit({ type, payload });
+  for (const tool of tools) emit("tool_call", tool);
+  emit("text_delta", { delta: "Новый ответ" });
+  frames.shift()();
+  const article = timeline.children.at(-1);
+  assert.match(article.innerHTML, /Инструменты: 4 · выполняется…/);
+  emit("turn_done", { stop_reason: "end_turn", message_id: 2 });
+
+  for (const markup of [saved, article.innerHTML]) {
+    assert.doesNotMatch(markup, /выполняется…|· in_progress|· pending/);
+    assert.match(markup, /Background · завершение не подтверждено/);
+    assert.match(markup, /Waiting · завершение не подтверждено/);
+    assert.match(markup, /Finished · completed/);
+    assert.match(markup, /Failed · failed/);
+  }
+  assert.match(saved, /Legacy · завершение не подтверждено/);
+  assert.match(saved, /Closed · завершение не подтверждено/);
 });
 
 test("Streaming tool group keeps open nested folds and opens the selected file diff", async () => {

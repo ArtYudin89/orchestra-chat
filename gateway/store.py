@@ -77,7 +77,8 @@ CREATE TABLE IF NOT EXISTS messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     role TEXT NOT NULL, text TEXT NOT NULL, thinking TEXT NOT NULL,
-    tools TEXT NOT NULL, attachments TEXT NOT NULL, created_at TEXT NOT NULL
+    tools TEXT NOT NULL, attachments TEXT NOT NULL, created_at TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS sessions_native ON sessions(provider, native_session_id)
     WHERE native_session_id <> '';
@@ -130,6 +131,9 @@ class Store:
                 self.db.execute("UPDATE sessions SET (context_chars, message_count, turn_count) = "
                                 f"(SELECT coalesce(sum({MESSAGE_CHARS}),0), count(*), "
                                 "count(CASE WHEN role='user' THEN 1 END) FROM messages WHERE session_id=sessions.id)")
+            msg_columns = {row["name"] for row in self.db.execute("PRAGMA table_info(messages)")}
+            if "kind" not in msg_columns:
+                self.db.execute("ALTER TABLE messages ADD COLUMN kind TEXT NOT NULL DEFAULT ''")
             self.db.execute("CREATE INDEX IF NOT EXISTS sessions_archived ON sessions(archived, cwd COLLATE NOCASE)")
             self.db.execute("CREATE INDEX IF NOT EXISTS sessions_deleted ON sessions(deleted_at, id) WHERE deleted_at<>''")
         self.purge_expired_deleted()
@@ -333,10 +337,29 @@ class Store:
 
     def system_context(self, session_id):
         row = self.db.execute(
-            "SELECT text FROM messages WHERE session_id=? AND role='system' ORDER BY id DESC LIMIT 1",
+            "SELECT text FROM messages WHERE session_id=? AND role='system' AND kind IN ('','context') "
+            "ORDER BY CASE WHEN kind='context' THEN 0 ELSE 1 END, id DESC LIMIT 1",
             (session_id,),
         ).fetchone()
         return row["text"] if row else ""
+
+    def refusal_fallback(self, session):
+        """Reroute notice of the last turn while the chat still ends with that safety refusal."""
+        if session["status"] != "error":
+            return None
+        row = self.db.execute(
+            "SELECT type,payload FROM events WHERE session_id=? AND type IN ('turn_done','refusal_fallback') "
+            "ORDER BY event_id DESC LIMIT 1", (session["id"],),
+        ).fetchone()
+        if not row or row["type"] != "refusal_fallback":
+            return None
+        payload = json.loads(row["payload"])
+        target = payload.pop("session_id", "")
+        if target and self.db.execute("SELECT 1 FROM sessions WHERE id=?", (target,)).fetchone():
+            payload["session_id"] = target
+        elif target:
+            payload["target_removed"] = True
+        return payload
 
     def detail(self, session_id):
         session = self.session(session_id)
@@ -366,6 +389,7 @@ class Store:
                  "tokens_exact": session["context_tokens"] or None, "messages": session["message_count"],
                  "turns": session["turn_count"]}
         return {"session": session, "messages": messages, "last_error": last_error, "context_stats": stats,
+                "refusal_fallback": self.refusal_fallback(session),
                 "queued_messages": self.queue(session_id),
                 "pending_permissions": [json.loads(row[0]) for row in pending],
                 "stream_after_event_id": stream_after}
@@ -403,12 +427,12 @@ class Store:
         self.global_event("queue_updated", {"session_id": session_id, "count": len(queue)})
         return queue
 
-    def message(self, session_id, role, text, thinking="", tools=(), attachments=(), created_at=None):
+    def message(self, session_id, role, text, thinking="", tools=(), attachments=(), created_at=None, kind=""):
         safe = self.redactor
         message_id = self.db.execute(
-            "INSERT INTO messages(session_id,role,text,thinking,tools,attachments,created_at) VALUES(?,?,?,?,?,?,?)",
+            "INSERT INTO messages(session_id,role,text,thinking,tools,attachments,created_at,kind) VALUES(?,?,?,?,?,?,?,?)",
             (session_id, role, safe.redact_text(text), safe.redact_text(thinking),
-             encode(safe.value(list(tools))), encode(safe.value(list(attachments))), created_at or stamp()),
+             encode(safe.value(list(tools))), encode(safe.value(list(attachments))), created_at or stamp(), kind),
         ).lastrowid
         self.db.execute("UPDATE sessions SET message_count=message_count+1, turn_count=turn_count+?, "
                         f"context_chars=context_chars+(SELECT {MESSAGE_CHARS} FROM messages WHERE id=?) WHERE id=?",

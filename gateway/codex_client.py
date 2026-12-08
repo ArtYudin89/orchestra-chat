@@ -3,6 +3,7 @@ import json
 import time
 
 from .process import Cancelled, Child, ClientError
+from .refusal import codex_refusal
 from .store import encode
 
 
@@ -128,7 +129,11 @@ class CodexTurn:
         if self.completed.get("status") == "interrupted":
             raise Cancelled
         if self.completed.get("status") != "completed":
-            detail = (self.completed.get("error") or {}).get("message")
+            error = self.completed.get("error") or {}
+            refusal = codex_refusal(error)
+            if refusal:
+                raise refusal
+            detail = error.get("message")
             raise ClientError(detail or "Ход Codex завершился ошибкой.")
 
     def interrupt(self):
