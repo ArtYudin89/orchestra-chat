@@ -75,8 +75,9 @@
     return split > 0 ? nativeKey(key.slice(0, split), key.slice(split + 1)) : "";
   }
 
-  const attentionOrder = new Map([["awaiting_permission", 0], ["working", 1], ["starting", 1], ["error", 2]]);
+  const attentionOrder = new Map([["awaiting_permission", 0], ["error", 2]]);
   const severity = new Map([["awaiting_permission", 3], ["error", 2], ["working", 1], ["starting", 1]]);
+  const isActive = (status) => status === "working" || status === "starting" || status === "awaiting_permission";
 
   function attentionDismissed(session) {
     return Boolean(session?.attention_dismissed_at) &&
@@ -133,6 +134,7 @@
     for (const [key, node] of nodes) {
       const { item } = node;
       if (!deleted && (Boolean(item.archived) !== archive || (archive && node.source !== "gateway")
+          || (filters.hideSleeping && item.sleeping)
           || (filters.noErrors && node.status === "error"))) {
         nodes.delete(key);
         continue;
@@ -167,7 +169,7 @@
       child.orphanParentLabel = "";
     }
     const activeId = filters.activeSessionId;
-    const childPriority = (node) => attentionOrder.get(node.status) ?? 3;
+    const childPriority = (node) => attentionOrder.get(node.status) ?? (isActive(node.status) ? 1 : 3);
     const latest = (a, b) => {
       const left = Date.parse(a), right = Date.parse(b);
       if (!Number.isFinite(left) || !Number.isFinite(right)) return (b || "").localeCompare(a || "");
@@ -193,7 +195,9 @@
       if (olderPeer && status === "error" && node.source === "gateway") suppressedPeerErrors.add(item.id);
       const suppressed = archive || deleted || attentionDismissed(item) || olderPeer ||
         (node.source === "native" && !(depth && status === "error"));
-      node.attentionRank = suppressed ? 3 : childPriority(node);
+      const unread = (Number(item.last_reply_event_id) || 0) > (Number(item.read_reply_event_id) || 0);
+      const rank = attentionOrder.get(status) ?? (unread ? 1 : 3);
+      node.attentionRank = suppressed ? 3 : rank;
       const cutoff = latest(dismissedThrough, item.attention_dismissed_at) > 0
         ? item.attention_dismissed_at : dismissedThrough;
       node.children = node.children.filter((child) => visit(child, depth + 1, parentMatched || matches, cutoff));
@@ -221,7 +225,8 @@
     const groups = new Map();
     for (const node of roots) {
       if (node.attentionRank < 3) { attention.push(node); continue; }
-      if (node.source === "gateway" && filters.groupDuplicates !== false && !archive && !deleted && !(node.hasActiveChild && node.expanded)) {
+      if (node.source === "gateway" && filters.groupDuplicates !== false && !archive && !deleted
+          && !isActive(node.status) && !(node.hasActiveChild && node.expanded)) {
         const title = (node.item.title || "").trim().toLowerCase().replace(/\s+/g, " ");
         const key = node.item.task_key ? "task:" + node.item.task_key : title.length >= 6 ? "title:" + title : "";
         if (key) {
@@ -554,6 +559,7 @@
     buildSessionTree,
     attentionDismissed,
     nativeKey,
+    nativeProvider,
     formatContextIndicator,
   };
 });

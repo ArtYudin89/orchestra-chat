@@ -241,7 +241,8 @@
       setState() {},
       async savePastedImage() { throw new Error("Вставка изображений доступна в VS Code."); },
       async getConfig() {
-        return { gatewayUrl, workspaceCwd, initialSessionId: (opts && opts.initialSessionId) || "" };
+        return { gatewayUrl, workspaceCwd, initialSessionId: opts?.initialSessionId || "",
+          taskKey: opts?.taskKey || "", projectId: opts?.projectId || "", taskTrackerUrl: opts?.taskTrackerUrl || "" };
       },
       async request(method, apiPath, body, { timeoutMs } = {}) {
         if (!fetchImpl) {

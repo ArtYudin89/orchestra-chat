@@ -18,7 +18,7 @@ from . import VERSION
 from .catalog import Catalog, Quotas
 from .history import HISTORY_LIMIT
 from .locks import ProviderBusy, ProviderLocks, clean_droid_settings
-from .manager import Manager, field, identifier, workspace
+from .manager import DEFAULT_AUTOSLEEP_SEC, Manager, field, identifier, workspace
 from .redact import Redactor
 from .router import choose_route
 from .store import ApiError, Store, encode
@@ -64,6 +64,21 @@ def read_or_create_token(directory):
     return token
 
 
+def read_host_id(directory, environ, redactor):
+    path = directory / "host_id"
+    host_id = environ.get("ORCH_HOST_ID", "").strip()
+    if not host_id:
+        try:
+            host_id = path.read_text(encoding="utf-8-sig").strip()
+        except FileNotFoundError:
+            # The gateway owns the data directory lock during startup.
+            path.write_text("local\n", encoding="ascii")
+            host_id = "local"
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", host_id) or redactor.redact_text(host_id) != host_id:
+        raise RuntimeError("Некорректный ORCH_HOST_ID или файл host_id.")
+    return host_id
+
+
 class Tickets:
     def __init__(self, clock=time.monotonic):
         self.clock = clock
@@ -101,17 +116,24 @@ class Gateway:
         self.store = None
         self.manager = None
         try:
+            environment = os.environ if environ is None else environ
             self.token = read_or_create_token(data_dir)
             self.bearer = ("Bearer " + self.token).encode("ascii")
-            self.redactor = Redactor.load(local, self.token, os.environ if environ is None else environ, home)
+            self.redactor = Redactor.load(local, self.token, environment, home)
+            self.host_id = read_host_id(data_dir, environment, self.redactor)
+            self.epoch = self.instance
+            try:
+                autosleep_sec = integer(environment.get("ORCH_AUTOSLEEP_SEC", str(DEFAULT_AUTOSLEEP_SEC)), 2**31 - 1)
+            except ApiError:
+                raise RuntimeError("Некорректный ORCH_AUTOSLEEP_SEC.") from None
             locks = ProviderLocks(locks_dir)
             self.catalog = Catalog(local, locks, registry=registry, command=command, home=home, environ=environ)
-            self.store = Store(data_dir / "state.db", self.redactor)
+            self.store = Store(data_dir / "state.db", self.redactor, host_id=self.host_id, epoch=self.epoch)
             self.store.recover()
-            links_path = (os.environ if environ is None else environ).get("ORCH_PEER_LINKS_PATH")
+            links_path = environment.get("ORCH_PEER_LINKS_PATH")
             if not links_path and home:
                 links_path = Path(home) / ".claude/state/peer-links.jsonl"
-            self.manager = Manager(self.store, self.catalog, locks, peer_links_path=links_path)
+            self.manager = Manager(self.store, self.catalog, locks, peer_links_path=links_path, autosleep_sec=autosleep_sec)
             self.quotas = Quotas(local, quota_factory)
             self.tickets = Tickets()
             clean_droid_settings()
@@ -195,6 +217,10 @@ def history_limit(query, key, default, maximum=HISTORY_LIMIT):
     if not result:
         raise ApiError(400, "Некорректный числовой параметр.")
     return result
+
+
+def requested_folders(query):
+    return [workspace(field({"cwd": path}, "cwd", limit=4096)) for path in query["cwd"]] if "cwd" in query else None
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -349,7 +375,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/health" and method == "GET":
             with store.changed:
                 return 200, {"ok": True, "service": "orch-gateway", "version": VERSION,
-                             "pid": os.getpid(), "active_sessions": len(manager.turns)}
+                             "pid": os.getpid(), "active_sessions": len(manager.turns),
+                             "host_id": self.app.host_id, "epoch": self.app.epoch}
         if path == "/api/models" and method == "GET":
             return 200, {"models": self.app.catalog.models(), "auto_routing": True}
         if path == "/api/route" and method == "POST":
@@ -376,6 +403,14 @@ class Handler(BaseHTTPRequestHandler):
             return 200, self.app.tickets.issue(GLOBAL_STREAM)
         if (path, method) in (("/api/quotas", "GET"), ("/api/quotas/refresh", "POST")):
             return self.app.quotas.read(manual=method == "POST")
+        if path == "/api/projects" and method == "GET":
+            projects, indexing = manager.projects()
+            return 200, {"projects": projects}, indexing
+        if path == "/api/search" and method == "GET":
+            text = field({"q": query.get("q", [""])[0]}, "q").strip()
+            offset = integer(query.get("offset", ["0"])[0], 2**31 - 1)
+            page, indexing = manager.search(text, requested_folders(query), history_limit(query, "limit", 30), offset)
+            return 200, page, indexing
         if path == "/api/history" and method == "GET":
             page, indexing = manager.history.page(
                 cwd=query.get("cwd", [None])[0], provider=query.get("provider", [""])[0],
@@ -397,7 +432,10 @@ class Handler(BaseHTTPRequestHandler):
                 return 201, {"session": manager.create(self.body())}
             if method == "GET":
                 limit = integer(query.get("limit", ["50"])[0], 500)
-                cwd = workspace(query["cwd"][0]) if "cwd" in query else None
+                cwd = requested_folders(query)
+                project = query.get("project_id", [None])[0]
+                if project is not None and not re.fullmatch(r"p_[0-9a-f]{32}", project):
+                    raise ApiError(400, "Некорректный project_id.")
                 include = integer(query.get("include_archived", ["0"])[0], 1)
                 flags = query.get("only_deleted", ["0"])
                 if flags not in (["0"], ["1"]):
@@ -406,10 +444,10 @@ class Handler(BaseHTTPRequestHandler):
                 if before and (len(before) != 2 or len(before[0]) > 40 or not re.fullmatch(r"s_[a-f0-9]{32}", before[1])):
                     raise ApiError(400, "Некорректная граница страницы.")
                 with store.changed:
-                    sessions = store.list(cwd, limit, include, before, only_deleted=flags == ["1"])
-                    archived = store.archived_count(cwd)
-                    deleted = store.deleted_count(cwd)
-                active = manager.history.session_extras(sessions, cwd)
+                    sessions = store.list(cwd, limit, include, before, only_deleted=flags == ["1"], project=project)
+                    archived = store.archived_count(cwd, project)
+                    deleted = store.deleted_count(cwd, project)
+                active = manager.history.session_extras(sessions, cwd, project)
                 return 200, {"sessions": sessions, "archived_count": archived, "deleted_count": deleted,
                              "active_peer_runs": active}
         if match:
@@ -448,6 +486,9 @@ class Handler(BaseHTTPRequestHandler):
             if action == "restore":
                 self.body()
                 return 200, {"session": manager.restore(session_id)}
+            if action == "sleep":
+                self.body()
+                return 200, {"session": manager.sleep(session_id)}
             if action == "messages":
                 return manager.submit(session_id, self.body())
             if action == "handoff":

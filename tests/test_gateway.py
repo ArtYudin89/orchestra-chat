@@ -331,6 +331,7 @@ else:
             if method == "session/load":
                 assert req["params"]["sessionId"] == sid
                 record("acp-load.json", {"id": sid})
+                record("acp-load-cwd.json", {"cwd": req["params"]["cwd"]})
             reply(ident, settings)
         elif method == "session/set_mode":
             mode = req["params"]["modeId"]
@@ -1564,6 +1565,203 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(self.token, token)
         self.assertEqual(self.detail(route), previous)
 
+    def test_sleep_conflicts_close_and_resume_acp(self):
+        route = self.create("antigravity", effort="low")
+        sid = route.rsplit("/", 1)[-1]
+        store, manager = self.server.app.store, self.server.app.manager
+        self.assertEqual(self.send(route, "permission")[0], 202)
+        data = self.status(route, "awaiting_permission")
+        pid = self.fixture("acp-pid.json")["pid"]
+        # Isolate each guard from the others after checking a real pending request.
+        self.assertEqual(self.api("POST", route + "/sleep")[0], 409)
+        self.assertEqual(self.api("POST", route + "/permission", {
+            "request_id": data["pending_permissions"][0]["request_id"], "option_id": "allow_once"})[0], 200)
+        self.status(route, "idle")
+        with store.transaction():
+            store.status(sid, "t_guard", "working")
+        self.assertEqual(self.api("POST", route + "/sleep")[0], 409)
+        with store.transaction():
+            store.status(sid, "t_guard", "idle")
+            store.enqueue(sid, "q_" + "0" * 32, "key", "queued", [])
+        self.assertEqual(self.api("POST", route + "/sleep")[0], 409)
+        with store.transaction():
+            store.db.execute("DELETE FROM queued_messages WHERE session_id=?", (sid,))
+            store.db.execute("INSERT INTO pending_permissions VALUES('guard',?,'t_guard','{}',NULL)", (sid,))
+        self.assertEqual(self.api("POST", route + "/sleep")[0], 409)
+        with store.transaction():
+            store.db.execute("DELETE FROM pending_permissions WHERE request_id='guard'")
+        self.assertTrue(pid_alive(pid))
+        conn, response = self.conn("GET", "/api/events")
+        with closing(conn), response:
+            self.receive(response)
+            status, body, _ = self.api("POST", route + "/sleep")
+            self.assertEqual(status, 200, body)
+            session = body["session"]
+            self.assertEqual(session["sleeping"], 1)
+            self.assertTrue(session["slept_at"])
+            event = self.receive(response)
+            self.assertEqual(event["payload"]["session"]["slept_at"], session["slept_at"])
+        self.assertNotIn(sid, manager.acp)
+        self.assertFalse(pid_alive(pid))
+        self.assertEqual(self.api("POST", route + "/sleep")[1]["session"]["slept_at"], session["slept_at"])
+        self.assertEqual(self.send(route, "a new turn", key="wake")[0], 202)
+        awake = self.status(route, "idle")["session"]
+        self.assertEqual((awake["sleeping"], awake["slept_at"], awake["native_session_id"]), (0, "", ACP_NATIVE))
+        self.assertEqual(self.fixture("acp-load.json"), {"id": ACP_NATIVE})
+        self.assertEqual(self.fixture("acp-load-cwd.json"), {"cwd": str(self.work)})
+
+    def test_sleep_restore_failure_preserves_native_session(self):
+        from gateway.process import ClientError
+
+        route = self.create("antigravity", effort="low")
+        self.send(route, "done")
+        self.status(route, "idle")
+        asleep = self.api("POST", route + "/sleep")[1]["session"]
+        with patch("gateway.manager.AcpClient.run", side_effect=ClientError("session/load: Session not found")) as run:
+            for attempt in range(2):
+                self.assertEqual(self.send(route, "resume", key="wake-" + str(attempt))[0], 202)
+                failed = self.status(route, "error")
+                self.assertIn("session/load", failed["last_error"])
+                row = failed["session"]
+                self.assertEqual((row["sleeping"], row["slept_at"], row["native_session_id"]),
+                                 (1, asleep["slept_at"], asleep["native_session_id"]))
+            self.assertEqual(run.call_count, 2)
+
+    def test_autosleep_config_and_idle_threshold(self):
+        self.stop_server()
+        self.env["ORCH_AUTOSLEEP_SEC"] = "0"
+        self.start_server()
+        self.assertIsNone(self.server.app.manager.autosleep_worker)
+        self.stop_server()
+        self.env["ORCH_AUTOSLEEP_SEC"] = "1"
+        self.start_server()
+        active = self.create("antigravity", effort="low")
+        idle = self.create("antigravity", effort="low")
+        self.send(active, "permission")
+        self.status(active, "awaiting_permission")
+        self.send(idle, "done")
+        self.assertEqual(self.status(idle, "idle")["session"]["sleeping"], 0)
+        wait_for(lambda: self.detail(idle)["session"]["sleeping"] == 1)
+        self.assertEqual(self.detail(active)["session"]["sleeping"], 0)
+        self.assertNotIn(idle.rsplit("/", 1)[-1], self.server.app.manager.acp)
+
+    def test_host_id_epoch_and_global_sequence(self):
+        self.env.pop("ORCH_HOST_ID", None)
+        self.stop_server()
+        (self.data_dir / "host_id").unlink(missing_ok=True)
+        self.start_server()
+        first = self.detail("/api/health")
+        self.assertEqual(first["host_id"], "local")
+        self.assertEqual((self.data_dir / "host_id").read_text().strip(), "local")
+        self.stop_server()
+        (self.data_dir / "host_id").write_text("windows-pc\n", encoding="ascii")
+        self.start_server()
+        second = self.detail("/api/health")
+        self.assertEqual(second["host_id"], "windows-pc")
+        self.assertNotEqual(first["epoch"], second["epoch"])
+        self.stop_server()
+        self.env["ORCH_HOST_ID"] = "from-env"
+        self.start_server()
+        third = self.detail("/api/health")
+        self.assertEqual(third["host_id"], "from-env")
+        self.assertNotEqual(second["epoch"], third["epoch"])
+        conn, response = self.conn("GET", "/api/events")
+        with closing(conn), response:
+            snapshot = self.receive(response)
+            self.create()
+            update = self.receive(response)
+        for event in (snapshot, update):
+            self.assertEqual((event["host_id"], event["epoch"]), (third["host_id"], third["epoch"]))
+        self.assertEqual(snapshot["seq"], snapshot["payload"]["through_event_id"])
+        self.assertEqual(update["seq"], snapshot["seq"] + 1)
+
+    def test_search_redacted_title_messages_and_native_aliases(self):
+        _, journal = self.native_journals()
+        with journal.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({"type": "user", "message": {"role": "user", "content": "Журнальный маяк " + REGEX_SECRET}}) + "\n")
+        history = self.server.app.manager.history
+        wait_for(lambda: not history.indexed()[1])
+        one = self.create("claude", title="Заголовочный маяк " + FILE_SECRET)
+        other = self.root / "other"
+        other.mkdir()
+        two = self.create(cwd=str(other))
+        one_id, two_id = (route.rsplit("/", 1)[-1] for route in (one, two))
+        store = self.server.app.store
+        with store.transaction():
+            store.native(one_id, CLAUDE_NATIVE)
+            store.message(one_id, "assistant", "Текстовый маяк " + REGEX_SECRET)
+            store.message(two_id, "user", "Текстовый маяк " + FILE_SECRET)
+
+        def search(q, **params):
+            return self.detail("/api/search?" + urlencode({"q": q, **params}))["items"]
+
+        hits = search("МАЯК")
+        self.assertEqual({h["session_id"] for h in hits}, {one_id, two_id})
+        self.assertEqual(len(hits), 2)
+        self.assertNotIn(FILE_SECRET, json.dumps(hits))
+        self.assertNotIn(REGEX_SECRET, json.dumps(hits))
+        external, = search("Журнальный маяк")
+        self.assertEqual((external["source"], external["session_id"]), ("native", one_id))
+        self.assertIn("[REDACTED]", external["snippet"])
+        hit, = search('"Текстовый маяк"', cwd=str(other), limit=1)
+        self.assertEqual(hit["session_id"], two_id)
+        self.assertEqual(search(REGEX_SECRET), [])
+        self.assertEqual(search("example_fake_secret_123456789"), [])
+        self.assertEqual(self.api("PATCH", one, {"title": "Renamed"})[0], 200)
+        self.assertEqual(search("Заголовочный"), [])
+        self.assertEqual(self.api("POST", one + "/trash")[0], 200)
+        self.assertEqual(search("Журнальный маяк"), [])
+        self.assertEqual([r["session_id"] for r in search("Текстовый")], [two_id])
+        with store.changed:
+            self.assertFalse(store.db.execute("SELECT 1 FROM messages_fts WHERE session_id=?", (one_id,)).fetchone())
+        self.assertEqual(self.api("POST", one + "/restore")[0], 200)
+        self.assertTrue(search("Текстовый", cwd=str(self.work)))
+        self.assertEqual(self.api("DELETE", two)[0], 200)
+        self.assertEqual(search("Текстовый", cwd=str(other)), [])
+        self.assertEqual(self.api("GET", "/api/search?q=needle", auth=False)[0], 401)
+        self.assertEqual(self.api("GET", "/api/search?q=needle&limit=0")[0], 400)
+        with patch("gateway.history.SEARCH_FILES_PER_PAGE", 1):
+            page = self.detail("/api/search?q=missingsearchterm")
+            self.assertEqual((page["items"], page["next_offset"]), ([], 1))
+            page = self.detail("/api/search?q=missingsearchterm&offset=1")
+            self.assertEqual((page["items"], page["next_offset"]), ([], 2))
+
+    def test_projects_scope_task_key_and_unread_replies(self):
+        self.native_journals()
+        wait_for(lambda: not self.server.app.manager.history.indexed()[1])
+        (self.work / ".git").mkdir()
+        elsewhere = self.root / "plain"
+        elsewhere.mkdir()
+        main = self.create("antigravity")
+        extra = self.create(cwd=str(elsewhere))
+
+        def projects():
+            return {p["cwd"]: p for p in self.detail("/api/projects")["projects"]}
+
+        before = projects()
+        scoped = before[str(self.work)]
+        self.assertTrue(scoped["is_git"])
+        self.assertGreater(scoped["session_count"], 1)
+        self.assertFalse(before[str(elsewhere)]["is_git"])
+        self.assertEqual(before[str(elsewhere)]["session_count"], 1)
+        self.assertEqual(scoped["attention_count"], 0)
+        query = "/api/sessions?" + urlencode({"project_id": scoped["project_id"]})
+        self.assertEqual([s["id"] for s in self.detail(query)["sessions"]], [main.split("/")[-1]])
+        both = "/api/sessions?" + urlencode([("cwd", str(self.work)), ("cwd", str(elsewhere))])
+        self.assertEqual({s["id"] for s in self.detail(both)["sessions"]}, {r.split("/")[-1] for r in (main, extra)})
+        status, body, _ = self.api("POST", "/api/sessions", {"provider": "codex", "project_id": scoped["project_id"],
+                                                             "task_key": "INF-118"})
+        self.assertEqual(status, 201, body)
+        self.assertEqual((body["session"]["cwd"], body["session"]["task_key"]), (str(self.work), "INF-118"))
+        self.send(main, "completed")
+        completed = self.status(main, "idle")["session"]
+        self.assertGreater(completed["last_reply_event_id"], 0)
+        self.assertEqual(projects()[str(self.work)]["attention_count"], 1)
+        self.assertEqual(self.api("PATCH", main, {"read_reply_event_id": completed["last_reply_event_id"]})[0], 200)
+        self.assertEqual(projects()[str(self.work)]["attention_count"], 0)
+        self.assertEqual(self.api("POST", extra + "/trash")[0], 200)
+        self.assertNotIn(str(elsewhere), projects())
+
     def test_delete_active_tree_and_shutdown_active_acp(self):
         codex = self.create()
         acp = self.create("antigravity", effort="low")
@@ -2486,13 +2684,18 @@ class GatewayTests(unittest.TestCase):
         old = self.create(archived=True)
         middle = self.create(archived=True)
         newest = self.create()
+        store = self.server.app.store
+        # Windows can give consecutive HTTP requests the same wall-clock stamp.
+        with store.transaction():
+            for n, route in enumerate((old, middle, newest)):
+                store.db.execute("UPDATE sessions SET updated_at=? WHERE id=?",
+                                 (iso(n), route.rsplit("/", 1)[-1]))
         page = self.detail("/api/sessions?include_archived=1&limit=1")["sessions"][0]
         self.assertEqual(page["id"], newest.rsplit("/", 1)[1])
         self.assertEqual(self.api("DELETE", newest)[0], 200)
         params = {"include_archived": 1, "before": page["updated_at"] + "|" + page["id"]}
         self.assertEqual([s["id"] for s in self.detail("/api/sessions?" + urlencode(params))["sessions"]],
                          [p.rsplit("/", 1)[1] for p in (middle, old)])
-        store = self.server.app.store
         sid = old.rsplit("/", 1)[1]
         with store.transaction():
             for n in range(270):
@@ -2878,6 +3081,7 @@ class LockTests(unittest.TestCase):
 
     def test_legacy_session_migration_is_repeatable_and_preserves_data(self):
         path = self.root / "legacy.db"
+        old_message = "Original message " + FILE_SECRET
         with closing(sqlite3.connect(str(path))) as db, db:
             db.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, provider TEXT, model TEXT,"
                        "effort TEXT, mode TEXT, cwd TEXT, task_key TEXT, status TEXT, native_session_id TEXT,"
@@ -2886,17 +3090,21 @@ class LockTests(unittest.TestCase):
                        "'idle','native','before','before',0)")
             db.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT REFERENCES sessions(id),"
                        "role TEXT, text TEXT, thinking TEXT, tools TEXT, attachments TEXT, created_at TEXT)")
-            db.execute("INSERT INTO messages VALUES (1,'old','user','Original message','','[]','[]','before')")
+            db.execute("INSERT INTO messages VALUES (1,'old','user',?,'','[]','[]','before')", (old_message,))
         for expected in (0, 1):
-            store = Store(path, Redactor())
+            store = Store(path, Redactor([FILE_SECRET]))
             try:
                 row = store.session("old")
                 self.assertEqual((row["deleted_at"], row["attention_dismissed_at"], row["attention_dismissed_event_id"]),
                                  ("", "", 0))
                 self.assertEqual((row["title"], row["native_session_id"], row["created_at"]), ("Legacy", "native", "before"))
-                self.assertEqual(store.detail("old")["messages"][0]["text"], "Original message")
+                self.assertEqual(store.detail("old")["messages"][0]["text"], old_message)
+                self.assertEqual((row["sleeping"], row["slept_at"]), (0, ""))
+                self.assertEqual(store.search("Original", None, 1)[0][0]["snippet"], "Original message [REDACTED]")
+                self.assertEqual(store.search("fake pult", None, 1)[0], [])
+                self.assertEqual(store.db.execute("SELECT count(*) FROM messages_fts").fetchone()[0], 2)
                 self.assertEqual((row["context_tokens"], row["context_chars"], row["message_count"], row["turn_count"]),
-                                 (321 if expected else 0, len("Original message"), 1, 1))
+                                 (321 if expected else 0, len(old_message), 1, 1))
                 self.assertEqual(store.detail("old")["context_stats"]["tokens_exact"], 321 if expected else None)
                 self.assertEqual([row[k] for k in ("parent_session_id", "parent_native_key", "link_kind", "archived")],
                                  ["", "", "", expected])

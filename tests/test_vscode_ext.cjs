@@ -106,7 +106,7 @@ function mountChat(fakeBridge, runtime = {}) {
     handlers: new Map(),
     visibilityState: "visible",
     getElementById(id) {
-      if (!elements.has(id)) elements.set(id, new Element(id.startsWith("sel-")));
+      if (!elements.has(id)) elements.set(id, new Element(id.startsWith("sel-") || id === "project-filter"));
       return elements.get(id);
     },
     createElement: () => new Element(),
@@ -945,11 +945,12 @@ function deferred() {
   return { promise, resolve };
 }
 
-function chatFixture({ sessions = [], items = [], models = [], quotas = [], workspaceCwd = "", taskTrackerUrl = "", request, runtime } = {}) {
+function chatFixture({ sessions = [], items = [], models = [], quotas = [], workspaceCwd = "", taskTrackerUrl = "",
+  request, runtime, saved = {}, config = {} } = {}) {
   const stored = new Map(sessions.map((s) => [s.id, { provider: "codex", status: "idle", mode: "default", ...s }]));
-  const fixture = { calls: [], streams: [], notices: [], statuses: [], externals: [], saved: {}, stored };
+  const fixture = { calls: [], streams: [], notices: [], statuses: [], externals: [], saved, stored };
   const fakeBridge = {
-    async getConfig() { return { workspaceCwd, taskTrackerUrl }; },
+    async getConfig() { return { workspaceCwd, taskTrackerUrl, ...config }; },
     async showDiff(before, after, title) { fixture.diff = [before, after, title]; },
     async openExternal(url) { fixture.externals.push(url); },
     getState: () => fixture.saved,
@@ -996,6 +997,11 @@ function chatFixture({ sessions = [], items = [], models = [], quotas = [], work
         const s = stored.get(route.split("/").at(-2));
         if (route.endsWith("/trash")) s.deleted_at = new Date().toISOString();
         else Object.assign(s, { archived: 0, deleted_at: "" });
+        return { session: { ...s } };
+      }
+      if (route.endsWith("/sleep")) {
+        const s = stored.get(route.split("/").at(-2));
+        Object.assign(s, { sleeping: 1, slept_at: new Date().toISOString() });
         return { session: { ...s } };
       }
       const id = route.split("/").pop();
@@ -1410,7 +1416,7 @@ test("Global status ordering, workspace scope, notification visibility and openi
   f.global({ type: "snapshot", event_id: 3, payload: { sessions: rows, through_event_id: 5, archived_count: 0,
     pending_permissions: [{ request_id: "p_sync", session_id: "s_wait", title: "Read", tool: "read" }] } });
   assert.deepEqual(f.get("session-list").children.map((r) => r.dataset.sessionId || r.textContent),
-    ["Требуют внимания", "s_wait", "s_start", "s_work", "s_err", "Недавние чаты", "s_idle"]);
+    ["Требуют внимания", "s_wait", "s_err", "Недавние чаты", "s_start", "s_work", "s_idle"]);
   assert.match(f.statuses.at(-1), /ждут: 1 · работают: 3/);
   assert.equal(f.notices[0].requestId, "p_sync");
   const permission = (id, event_id) => f.global({ type: "permission_request", event_id,
@@ -1455,6 +1461,117 @@ test("Native history resume and transfer use their displayed providers, models a
     { target_provider: "claude", model: "saved-model", effort: "low", mode: "default" },
     { target_provider: "codex", model: "codex-model", effort: "high", mode: "default" },
   ]);
+});
+
+test("Project scope and hide-sleeping persist, while sleep and wake update the same chat", async () => {
+  const cwd = "C:/work", other = "D:/other";
+  const sessions = [{ id: "s_a", cwd, provider: "antigravity" }, { id: "s_busy", cwd, status: "working" },
+    { id: "s_other", cwd: other }];
+  const options = { workspaceCwd: cwd, sessions, request: (_method, route) => route === "/api/projects" ? {
+    projects: [{ project_id: "p_work", cwd, name: "work" }, { project_id: "p_other", cwd: other, name: "other" }],
+  } : undefined };
+  const f = chatFixture(options);
+  await tick();
+  assert.ok(!f.menu(f.row("s_busy")).children.some((button) => button.textContent === "Усыпить"));
+  await f.action(f.row("s_a"), "Усыпить", true);
+  assert.match(f.row("s_a").children[0].innerHTML, /Спит/);
+  assert.ok(f.calls.some((c) => c.method === "POST" && c.route === "/api/sessions/s_a/sleep"));
+  const toggle = f.get("hide-sleeping");
+  toggle.checked = true;
+  toggle.handlers.get("change")();
+  assert.equal(f.row("s_a"), undefined);
+  const asleep = { ...f.stored.get("s_a") };
+  f.global({ type: "snapshot", event_id: 1, payload: { sessions: [asleep, sessions[1], sessions[2]] } });
+  const awake = { ...asleep, sleeping: 0, slept_at: "", status: "working", last_event_id: 5 };
+  Object.assign(f.stored.get("s_a"), awake);
+  f.global({ type: "session_updated", event_id: 2, payload: { session: awake } });
+  assert.ok(f.row("s_a"));
+  const picker = f.get("project-filter");
+  assert.deepEqual(picker.children.map((item) => item.value), ["", cwd, other]);
+  picker.value = other;
+  picker.handlers.get("change")();
+  await tick();
+  assert.deepEqual(f.rows().map((row) => row.dataset.sessionId), ["s_other"]);
+  assert.equal(f.saved.sidebarFilters.projectCwd, other);
+  assert.equal(f.saved.sidebarFilters.hideSleeping, true);
+  const restored = chatFixture({ ...options, saved: f.saved });
+  await tick();
+  assert.equal(restored.get("project-filter").value, other);
+  assert.equal(restored.get("hide-sleeping").checked, true);
+  assert.deepEqual(restored.rows().map((row) => row.dataset.sessionId), ["s_other"]);
+  await restored.click("filter-all");
+  await tick();
+  assert.equal(restored.rows().length, 3);
+  assert.equal(restored.calls.some((c) => c.method === "DELETE"), false);
+});
+
+test("Cross-chat search debounces, follows native pages, and opens a text match safely", async () => {
+  const timers = new Map();
+  let timer = 0;
+  const item = { session_id: "s_hit", provider: "codex", title: "Заголовок", snippet: "<img onerror=alert(1)>" };
+  const native = { native_id: "native-found", provider: "claude", title: "Внешний чат", snippet: "Точное совпадение" };
+  const f = chatFixture({ workspaceCwd: "C:/work", sessions: [
+    { id: "s_first", cwd: "C:/work" }, { id: "s_hit", cwd: "C:/work" },
+  ], request: (_method, route) => {
+    if (route.startsWith("/api/search?")) {
+      const params = new URLSearchParams(route.split("?")[1]);
+      assert.equal(params.get("q"), "точный текст");
+      assert.equal(params.get("cwd"), "C:/work");
+      return params.has("offset") ? { items: [native] } : { items: [item], next_offset: 32 };
+    }
+    if (route.startsWith("/api/history/claude/native-found")) return { item: native, messages: [] };
+  }, runtime: {
+    setTimeout(fn, ms) { timers.set(++timer, { fn, ms }); return timer; },
+    clearTimeout(id) { timers.delete(id); },
+  } });
+  await tick();
+  const search = f.get("history-search");
+  for (const query of ["точный", "точный текст"]) {
+    search.value = query;
+    search.handlers.get("input")();
+  }
+  assert.equal(f.calls.some((call) => call.route.startsWith("/api/search?")), false);
+  async function fireSearchTimers() {
+    for (const [id, task] of [...timers]) {
+      if (task.ms !== 250) continue;
+      timers.delete(id);
+      await task.fn();
+    }
+    await tick();
+  }
+  await fireSearchTimers();
+  await fireSearchTimers();
+  const results = f.get("session-list").children.filter((child) => child.className === "session-item search-result");
+  assert.equal(results.length, 2);
+  assert.equal(results[0].children[1].textContent, item.snippet);
+  assert.equal(results[0].children[1].innerHTML, "");
+  await results[0].handlers.get("click")(clickEvent());
+  assert.equal(f.streams.at(-1).id, "s_hit");
+  await results[1].handlers.get("click")(clickEvent());
+  assert.ok(f.calls.some((c) => c.route.startsWith("/api/history/claude/native-found")));
+});
+
+test("A background reply requires attention until its conversation is displayed", async () => {
+  const first = { id: "s_first", status: "idle" };
+  const running = { id: "s_reply", status: "working", last_event_id: 9, read_reply_event_id: 0 };
+  const f = chatFixture({ sessions: [first, running] });
+  await tick();
+  const headings = () => f.get("session-list").children.filter((child) => child.className === "list-group-label")
+    .map((child) => child.textContent);
+  f.global({ type: "snapshot", event_id: 1, payload: { sessions: [first, running] } });
+  assert.ok(!headings().includes("Требуют внимания"));
+  const done = { ...running, status: "idle", last_event_id: 10, last_reply_event_id: 10 };
+  Object.assign(f.stored.get(done.id), done);
+  f.global({ type: "session_updated", event_id: 2, payload: { session: done } });
+  assert.ok(headings().includes("Требуют внимания"));
+  f.elements.document.visibilityState = "hidden";
+  await f.row(done.id).handlers.get("click")(clickEvent());
+  assert.equal(f.calls.some((call) => call.body.read_reply_event_id), false);
+  f.elements.document.visibilityState = "visible";
+  f.elements.document.handlers.get("visibilitychange")();
+  await tick();
+  assert.equal(f.stored.get(done.id).read_reply_event_id, 10);
+  assert.ok(!headings().includes("Требуют внимания"));
 });
 
 test("Chat metadata, task search, context menu, archive and confirmed trash", async () => {
@@ -1679,7 +1796,8 @@ test("Peer tree breaks cycles, keeps orphan and handoff roots and groups only in
     { id: "orphan", link_kind: "peer", parent_gateway_id: "gone", peer_caller: "claude" },
   ];
   const { recent, attention } = render.buildSessionTree({ sessions, filters: { activeSessionId: "b" } });
-  assert.deepEqual(attention.map((n) => n.key), ["gw:busy"]);
+  assert.deepEqual(attention.map((n) => n.key), []);
+  assert.equal(recent.find((n) => n.key === "gw:busy").status, "working");
   const main = recent.find((n) => n.key === "gw:a");
   assert.deepEqual(main.handoffFrom, { gatewayId: "src", nativeKey: "", label: "Источник" });
   assert.deepEqual(main.duplicates.map((n) => n.key), ["gw:b"]);
@@ -1687,7 +1805,7 @@ test("Peer tree breaks cycles, keeps orphan and handoff roots and groups only in
   assert.equal(recent.find((n) => n.key === "gw:d").duplicates.length, 1);
   assert.equal(recent.find((n) => n.key === "gw:orphan").orphanParentLabel, "Claude");
   const all = recent.flatMap((n) => [n, ...n.children, ...n.duplicates]);
-  assert.deepEqual(all.map((n) => n.item.id).sort(), sessions.filter((s) => s.id !== "busy").map((s) => s.id).sort());
+  assert.deepEqual(all.map((n) => n.item.id).sort(), sessions.map((s) => s.id).sort());
   assert.ok(recent.find((n) => n.key === "gw:self"));
   assert.equal(render.buildSessionTree({ sessions, filters: { groupDuplicates: false } }).recent.length, recent.length + 2);
 });
@@ -2347,7 +2465,8 @@ test("End-to-end integration: GatewayClient & WebBridge against real Python 3.9 
   const child = spawn(
     pyBin,
     ["-X", "utf8", "-c", isolatedGateway, tmp, "serve", "--port", String(port), "--data-dir", dataDir, "--locks-dir", locksDir],
-    { cwd: pultDir, env: { ...process.env, HOME: tmp, USERPROFILE: tmp, ORCH_PULT_DIR: "", ORCH_PEER_PATH: "" },
+    { cwd: pultDir, env: { ...process.env, HOME: tmp, USERPROFILE: tmp, ORCH_PULT_DIR: "", ORCH_PEER_PATH: "",
+      ORCH_HOST_ID: "e2e-windows", ORCH_AUTOSLEEP_SEC: "0" },
       stdio: ["ignore", "pipe", "pipe"], windowsHide: true }
   );
 
@@ -2395,7 +2514,12 @@ test("End-to-end integration: GatewayClient & WebBridge against real Python 3.9 
       gatewayUrl: `http://127.0.0.1:${port}`,
       token,
       workspaceCwd: pultDir,
+      taskKey: "PROJ-118",
     });
+    assert.equal((await wb.getConfig()).taskKey, "PROJ-118");
+    const health = await wb.request("GET", "/api/health");
+    assert.equal(health.host_id, "e2e-windows");
+    assert.ok(health.epoch);
     const created = await wb.request("POST", "/api/sessions", {
       provider: "codex",
       model: cdx.default_model || "gpt-6.2-sol",
@@ -2414,6 +2538,18 @@ test("End-to-end integration: GatewayClient & WebBridge against real Python 3.9 
     assert.equal(detail.session.task_key, "PROJ-118");
     assert.deepEqual(detail.queued_messages, []);
     assert.equal(typeof detail.stream_after_event_id, "number");
+
+    const { projects } = await client.request("GET", "/api/projects");
+    assert.equal(projects.length, 1);
+    assert.equal(projects[0].session_count, 1);
+    const query = `/api/sessions?project_id=${projects[0].project_id}`;
+    assert.equal((await client.request("GET", query)).sessions[0].id, sid);
+    const match = await client.request("GET", "/api/search?q=smoke");
+    assert.equal(match.items[0].session_id, sid);
+    assert.equal(match.items[0].snippet, "E2E smoke");
+    const asleep = await wb.request("POST", `/api/sessions/${sid}/sleep`, {});
+    assert.equal(asleep.session.sleeping, 1);
+    assert.ok(asleep.session.slept_at);
 
     const patched = await client.request("PATCH", `/api/sessions/${sid}`, { title: "E2E updated", mode: "workspace" });
     assert.equal(patched.session.title, "E2E updated");

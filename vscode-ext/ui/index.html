@@ -54,7 +54,7 @@
           <button type="button" class="seg-btn" id="filter-all">Все</button>
         </div>
         <div class="sidebar-search">
-          <input id="history-search" type="search" placeholder="Поиск по чатам…" autocomplete="off" spellcheck="false">
+          <input id="history-search" type="search" aria-label="Поиск по чатам и сообщениям" placeholder="Поиск по чатам…" autocomplete="off" spellcheck="false">
           <select id="history-provider" aria-label="Фильтр провайдера">
             <option value="">Все CLI</option>
             <option value="claude">Claude</option>
@@ -64,6 +64,12 @@
             <option value="qwen">Qwen</option>
             <option value="droid">Droid</option>
           </select>
+        </div>
+        <div class="sidebar-search project-filters">
+          <select id="project-filter" aria-label="Фильтр по проекту">
+            <option value="">Проекты</option>
+          </select>
+          <label><input id="hide-sleeping" type="checkbox"> Скрыть спящие</label>
         </div>
         <div class="list-filters" aria-label="Фильтры чатов">
           <button type="button" class="seg-btn" id="list-all" aria-pressed="true">Все</button>

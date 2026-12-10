@@ -3,6 +3,7 @@ from collections import deque
 from contextlib import closing
 from datetime import datetime, timezone
 import json
+from itertools import islice
 import os
 from pathlib import Path
 import re
@@ -13,8 +14,8 @@ from urllib.parse import urlsplit
 from urllib.request import url2pathname
 
 from . import catalog
-from .peer_tree import EMPTY_LINK, TASK_KEY, PeerTree, cwd_key, epoch, native_provider
-from .store import ApiError
+from .peer_tree import EMPTY_LINK, TASK_KEY, PeerTree, cwd_key, epoch, native_key, native_provider
+from .store import ApiError, project_id
 
 
 PROVIDERS = ("claude", "codex", "antigravity", "kimi", "qwen", "droid")
@@ -29,6 +30,8 @@ IMPORT_LIMIT = 100
 SUMMARY_LIMIT = 12000
 LIST_WAIT = 0.1
 LOOKUP_WAIT = 12
+SEARCH_FILES_PER_PAGE = 32
+SEARCH_PAGE_SECONDS = 0.5
 JOURNAL_ERRORS = (OSError, ValueError, TypeError, AttributeError, IndexError, KeyError)
 RUN_MARK = re.compile(r"\[peer-run:([A-Za-z0-9_-]{6,64})\]")
 RUN_ID = re.compile(r"[A-Za-z0-9_-]{6,64}\Z")
@@ -430,20 +433,62 @@ class History:
             with self.changed:
                 return self.items, False
 
-    def page(self, cwd=None, provider="", q="", limit=80):
+    def page(self, cwd=None, provider="", q="", limit=80, *, full_text=False, excluded=(), offset=0):
         if provider and provider not in PROVIDERS:
             raise ApiError(400, "Неизвестный провайдер истории.")
+        if full_text:
+            index, indexing = self.tree_index(True)
+            return self.search_page(index, cwd, q, limit, excluded, offset), indexing
         runs = self.read_peer_links()
         statuses = {key: self.live_status(run) for key, run in runs.items()}
         index, indexing = self.tree_index("working" in statuses.values())
         tree = self.tree(index, runs, statuses)
         return self.redactor.value(tree.page(cwd, provider, q, limit)), indexing
 
+    def search_page(self, index, cwd, q, limit, excluded, offset):
+        scope = {cwd_key(path) for path in (cwd or ())}
+        needle = re.compile(re.escape(q), re.IGNORECASE)
+        hits = []
+        candidates = (entry for entry in index.values() if
+                      (not scope or cwd_key(entry[2]["cwd"]) in scope) and
+                      native_key(entry[2]["provider"], entry[2]["native_id"]) not in excluded)
+        deadline = time.monotonic() + SEARCH_PAGE_SECONDS
+        next_offset = None
+        for position, (_, path, item) in enumerate(islice(candidates, offset, None), offset):
+            if position > offset and (position - offset >= SEARCH_FILES_PER_PAGE or time.monotonic() >= deadline):
+                next_offset = position
+                break
+            snippet = self.search_snippet(needle, path, item)
+            if snippet is not None:
+                hits.append({**item, "snippet": snippet})
+                if len(hits) == limit:
+                    break
+        return {"items": self.redactor.value(hits), "next_offset": next_offset}
+
+    def search_snippet(self, needle, path, item):
+        match = needle.search(item["title"])
+        if match:
+            return item["title"]
+        try:
+            events = catalog.load_peer().DRIVERS[item["provider"]].parse_events(path)
+            for _, kind, text in events:
+                if kind not in ("user", "assistant", "summary") or not isinstance(text, str):
+                    continue
+                safe = self.redactor.redact_text(text)
+                match = needle.search(safe)
+                if match:
+                    start = max(0, match.start() - 72)
+                    end = min(len(safe), match.end() + 144)
+                    return ("…" if start else "") + safe[start:end] + ("…" if end < len(safe) else "")
+        except JOURNAL_ERRORS:
+            pass  # A journal can be rotated during a search.
+        return None
+
     def list(self, cwd=None, provider="", q="", limit=80):
         page, indexing = self.page(cwd, provider, q, limit)
         return page["items"], indexing
 
-    def session_extras(self, sessions, cwd):
+    def session_extras(self, sessions, cwd, project=None):
         runs = self.read_peer_links()
         statuses = {key: self.live_status(run) for key, run in runs.items()}
         needs_index = ("working" in statuses.values() or
@@ -461,7 +506,9 @@ class History:
             if node:
                 # Imported native chats and gateway rows share one ancestry, including cycle cuts.
                 row.update({key: node[key] for key in EMPTY_LINK}, parent_session_id=node["parent_gateway_id"])
-        return self.redactor.value([row for row in tree.active if not cwd or cwd_key(cwd) == cwd_key(row["cwd"])])
+        scope = {cwd_key(path) for path in ([cwd] if isinstance(cwd, str) else (cwd or ()))}
+        return self.redactor.value([row for row in tree.active if (not scope or cwd_key(row["cwd"]) in scope)
+                                    and (project is None or project_id(row["cwd"]) == project)])
 
     def lookup(self, provider, native_id):
         if provider not in PROVIDERS or not isinstance(native_id, str) or not NATIVE_ID.fullmatch(native_id):

@@ -28,6 +28,8 @@
     listGroups: document.getElementById("list-groups"),
     historySearch: document.getElementById("history-search"),
     historyProvider: document.getElementById("history-provider"),
+    projectFilter: document.getElementById("project-filter"),
+    hideSleeping: document.getElementById("hide-sleeping"),
     sessionList: document.getElementById("session-list"),
     selProvider: document.getElementById("sel-provider"),
     selModel: document.getElementById("sel-model"),
@@ -83,7 +85,15 @@
     openingId: "",
     workspaceCwd: "",
     taskTrackerUrl: "",
+    taskDraft: null,
     filterByCwd: true,
+    projectCwd: "",
+    projectRequest: 0,
+    hideSleeping: false,
+    searchRequest: 0,
+    searchResults: [],
+    searchPending: false,
+    searchError: "",
     historyQuery: "",
     historyProviderFilter: "",
     models: [],
@@ -708,6 +718,10 @@
         if (title) editField(s, "title", title);
       });
       action(s.archived ? "Из архива" : "В архив", () => patchMetadata(s.id, { archived: !s.archived }));
+      if (!s.sleeping && !["working", "starting", "awaiting_permission"].includes(s.status) &&
+          ![state, secondary].some((chat) => chat.activeSession?.id === s.id && chat.queuedMessages.length)) {
+        action("Усыпить", () => patchMetadata(s.id, {}, { sleep: true }));
+      }
       const separator = document.createElement("div");
       separator.setAttribute("role", "separator");
       menu.appendChild(separator);
@@ -787,7 +801,7 @@
     row.dataset.sessionId = s.id;
     const main = document.createElement("div");
     main.className = "session-item-main";
-    const status = R.chatStatus(s.status);
+    const status = s.sleeping ? { tone: "muted", label: "Спит" } : R.chatStatus(s.status);
     const badge = s.task_key ? `<span class="task-badge">${R.escapeHtml(s.task_key)}</span>` : "";
     main.innerHTML = compact || `<div class="session-item-title">${R.escapeHtml(s.title || "Без названия")}</div>`
       + `<div class="session-item-sub"><span class="prov-tag">${R.escapeHtml(R.PROVIDER_LABELS[s.provider] || s.provider)}</span>${badge}<span class="chat-status ${status.tone}">${R.escapeHtml(status.label)}</span><span>${R.escapeHtml(formatShortDate(s.updated_at))}</span></div>`;
@@ -803,12 +817,13 @@
     return row;
   }
 
-  async function patchMetadata(id, fields) {
+  async function patchMetadata(id, fields, { sleep = false, quiet = false } = {}) {
     try {
-      const { session } = await bridge.request("PATCH", `/api/sessions/${encodeURIComponent(id)}`, fields);
+      const { session } = await bridge.request(sleep ? "POST" : "PATCH",
+        `/api/sessions/${encodeURIComponent(id)}${sleep ? "/sleep" : ""}`, fields);
       if (!session) return;
       // Only display values returned by the gateway's redactor.
-      for (const row of [state.activeSession, state.secondarySession, state.sessions.find((s) => s.id === id),
+      for (const row of [state.activeSession, secondary.activeSession, state.sessions.find((s) => s.id === id),
         state.globalSessions?.get(id), state.archiveRows.get(id)]) {
         if (row?.id === id && !(row.updated_at > session.updated_at)) {
           Object.assign(row, session);
@@ -818,7 +833,7 @@
       renderSessionList();
       updateControls();
     } catch (err) {
-      showBanner(`Не удалось изменить чат: ${err.message}`, true);
+      if (!quiet) showBanner(`${sleep ? "Не удалось усыпить чат" : "Не удалось изменить чат"}: ${err.message}`, true);
     }
   }
 
@@ -954,6 +969,7 @@
     }
     if (item.link_confidence === "inferred") tag("предположительно", "Связь определена по времени, папке и провайдеру");
     if (node.depthBadge) tag(node.depthBadge);
+    if (compact && item.sleeping) tag("Спит");
     if (node.orphanParentLabel) tag("↳ от " + node.orphanParentLabel);
     if (node.handoffFrom) {
       const label = "⇄ из " + (node.handoffFrom.label || "чата");
@@ -997,13 +1013,16 @@
     }
     if (state.editing && state.editing.host !== el.metaEditor) return;
     el.sessionList.innerHTML = "";
-    const scope = state.filterByCwd && folderKey(state.workspaceCwd);
-    const tree = R.buildSessionTree({ sessions: state.sessions, historyItems: state.historyItems,
+    const scope = folderKey(listCwd());
+    const tree = R.buildSessionTree({ sessions: state.sessions.filter((s) => !scope || folderKey(s.cwd) === scope),
+      historyItems: state.historyItems.filter((s) => !scope || folderKey(s.cwd) === scope),
       activePeerRuns: state.activePeerRuns.filter((r) => !scope || folderKey(r.cwd) === scope),
       filters: { q: state.historyQuery, provider: state.historyProviderFilter, listMode: state.listMode,
-        noErrors: state.noErrors, groupDuplicates: state.groupDuplicates, groupExpanded: state.groupExpanded,
+        noErrors: state.noErrors, hideSleeping: state.hideSleeping,
+        groupDuplicates: state.groupDuplicates, groupExpanded: state.groupExpanded,
         treeExpandedOverrides: state.treeExpandedOverrides, activeSessionId: state.openingId || state.activeSession?.id } });
     state.sessionTree = tree;
+    if (state.historyQuery.trim() && state.listMode === "all") renderSearchResults();
     const deleted = state.listMode === "deleted";
     if (deleted) {
       const hint = document.createElement("p");
@@ -1036,12 +1055,43 @@
       el.sessionList.appendChild(head);
       rows.forEach((node) => renderTreeNode(node, false, rows === tree.attention));
     }
-    if (state.listMode === "all" && (!state.historySupported || !sections.some(([, rows]) => rows.length))) {
+    if (state.listMode === "all" && !state.historyQuery.trim() &&
+        (!state.historySupported || !sections.some(([, rows]) => rows.length))) {
       const hint = document.createElement("p");
       hint.className = "empty-hint";
       hint.textContent = state.historySupported ? "Чатов по фильтру не найдено."
         : "Перезапустите локальный шлюз (команда «Перезапустить шлюз»), чтобы загрузить все прошлые чаты.";
       el.sessionList.appendChild(hint);
+    }
+  }
+
+  function renderSearchResults() {
+    const rows = state.searchResults.filter((item) => {
+      const live = state.globalSessions?.get(item.session_id) || state.archiveRows.get(item.session_id);
+      const sleeping = live?.sleeping ?? item.sleeping;
+      return (!state.hideSleeping || !sleeping) &&
+        (!state.historyProviderFilter || R.nativeProvider(item.provider) === state.historyProviderFilter);
+    });
+    const heading = document.createElement("div");
+    heading.className = "list-group-label";
+    heading.setAttribute("role", "status");
+    heading.textContent = state.searchError || (state.searchPending ? "Ищу в чатах…" :
+      rows.length ? "Результаты поиска" : "Совпадений в тексте нет");
+    el.sessionList.appendChild(heading);
+    for (const item of rows) {
+      const button = rowButton("session-item search-result", "", item.title || "Без названия", () => {
+        if (item.session_id) return openSession(item.session_id);
+        return previewHistoryItem(item);
+      });
+      const title = document.createElement("span");
+      title.className = "session-item-title";
+      title.textContent = item.title || "Без названия";
+      const snippet = document.createElement("span");
+      snippet.className = "session-item-sub";
+      snippet.textContent = item.snippet || "";
+      button.appendChild(title);
+      if (snippet.textContent !== title.textContent) button.appendChild(snippet);
+      el.sessionList.appendChild(button);
     }
   }
 
@@ -1414,6 +1464,10 @@
           renderPermissions(chat);
         }
         refreshChatControls(chat);
+        if (payload.reply && Number.isSafeInteger(ev.event_id)) {
+          chat.renderedReplyEventId = Math.max(chat.renderedReplyEventId || 0, ev.event_id);
+          markReplyRead(chat);
+        }
         loadSessions().catch(() => {});
         break;
       }
@@ -1528,8 +1582,12 @@
     return String(cwd || "").replace(/\\/g, "/").replace(/\/$/, "").toLowerCase();
   }
 
+  function listCwd() {
+    return state.projectCwd || (state.filterByCwd ? state.workspaceCwd : "");
+  }
+
   function syncGlobalList() {
-    const folder = state.filterByCwd && folderKey(state.workspaceCwd);
+    const folder = folderKey(listCwd());
     const rows = state.listMode === "deleted" ? state.deletedRows :
       state.listMode === "archive" ? state.archiveRows : state.globalSessions;
     state.sessions = [...rows.values()].filter((s) => !folder || folderKey(s.cwd) === folder).map((s) => {
@@ -1618,6 +1676,7 @@
     state.archiveRows.delete(id);
     state.deletedRows.delete(id);
     if (event.type === "session_deleted" || (session?.deleted_at && p.deleted_delta > 0)) {
+      state.searchResults = state.searchResults.filter((item) => item.session_id !== id);
       closeRemovedChat(id);
     }
     if (session) {
@@ -1656,7 +1715,7 @@
     const deleted = state.listMode === "deleted";
     const paged = archive || deleted;
     const params = new URLSearchParams({ limit: paged ? "500" : "50" });
-    if (state.filterByCwd && state.workspaceCwd) params.set("cwd", state.workspaceCwd);
+    if (listCwd()) params.set("cwd", listCwd());
     if (archive) params.set("include_archived", "1");
     if (deleted) params.set("only_deleted", "1");
     const changes = new Map();
@@ -1741,9 +1800,7 @@
     }
     const params = new URLSearchParams();
     params.set("limit", "80");
-    if (state.filterByCwd && state.workspaceCwd) {
-      params.set("cwd", state.workspaceCwd);
-    }
+    if (listCwd()) params.set("cwd", listCwd());
     if (state.historyProviderFilter) {
       params.set("provider", state.historyProviderFilter);
     }
@@ -1772,6 +1829,79 @@
     renderSessionList();
   }
 
+  async function loadProjects(attempt = 0) {
+    const token = ++state.projectRequest;
+    try {
+      const res = await bridge.request("GET", "/api/projects");
+      if (token !== state.projectRequest || !Array.isArray(res?.projects)) return;
+      if (state.taskDraft?.projectId && !state.taskDraft.cwd) {
+        state.taskDraft.cwd = res.projects.find((project) => project.project_id === state.taskDraft.projectId)?.cwd;
+      }
+      const placeholder = document.createElement("option");
+      placeholder.value = "";
+      placeholder.textContent = "Проекты";
+      const options = res.projects.map((project) => {
+        const option = document.createElement("option");
+        option.value = project.cwd;
+        option.textContent = project.name;
+        option.title = project.cwd;
+        return option;
+      });
+      if (state.projectCwd && !options.some((option) => option.value === state.projectCwd)) {
+        const option = document.createElement("option");
+        option.value = state.projectCwd;
+        option.textContent = shortPath(state.projectCwd);
+        options.push(option);
+      }
+      el.projectFilter.replaceChildren(placeholder, ...options);
+      el.projectFilter.value = state.projectCwd;
+      if (res._indexing && attempt < 8) {
+        setTimeout(() => { if (token === state.projectRequest) loadProjects(attempt + 1); }, 2500);
+      }
+    } catch (_err) {} // Older gateways still support the workspace scope buttons.
+  }
+
+  function scheduleSearch() {
+    if (state.searchTimer) clearTimeout(state.searchTimer);
+    const token = ++state.searchRequest;
+    state.searchResults = [];
+    state.searchError = "";
+    const query = state.historyQuery.trim();
+    state.searchPending = Boolean(query);
+    if (query) state.searchTimer = setTimeout(() => loadSearch(token, query), 250);
+    renderSessionList();
+  }
+
+  async function loadSearch(token, query, attempt = 0, offset = 0) {
+    const params = new URLSearchParams({ q: query, limit: "40" });
+    if (listCwd()) params.set("cwd", listCwd());
+    if (offset) params.set("offset", offset);
+    try {
+      const res = await bridge.request("GET", `/api/search?${params.toString().replace(/\./g, "%2E")}`);
+      if (token !== state.searchRequest) return;
+      const found = offset ? [...state.searchResults] : [];
+      const key = (item) => item.session_id || R.nativeKey(item.provider, item.native_session_id || item.native_id);
+      const seen = new Set(found.map(key));
+      for (const item of res?.items || []) {
+        if (!seen.has(key(item))) {
+          found.push(item);
+          seen.add(key(item));
+        }
+      }
+      state.searchResults = found.slice(0, 40);
+      const next = Number.isSafeInteger(res?.next_offset) && res.next_offset > offset && found.length < 40;
+      const refresh = !next && res?._indexing && attempt < 8;
+      state.searchPending = Boolean(next || refresh);
+      if (next) state.searchTimer = setTimeout(() => loadSearch(token, query, attempt, res.next_offset), 250);
+      else if (refresh) state.searchTimer = setTimeout(() => loadSearch(token, query, attempt + 1), 2500);
+    } catch (err) {
+      if (token !== state.searchRequest) return;
+      state.searchPending = false;
+      state.searchError = `Поиск по тексту недоступен · ${err.message}`;
+    }
+    renderSessionList();
+  }
+
   function clearConversation(chat = state) {
     if (chat === state) state.editing?.cancel();
     chat.openingId = "";
@@ -1788,6 +1918,7 @@
     chat.pendingPermissions.clear();
     chat.turnError = "";
     chat.lastEventId = 0;
+    chat.renderedReplyEventId = 0;
     chat.pendingDraftKey = "";
     if (chat === secondary) {
       chat.attachments = [];
@@ -1938,6 +2069,7 @@
     }
     chat.openingId = "";
     chat.activeSession = res.session;
+    chat.renderedReplyEventId = res.session.last_reply_event_id || 0;
     chat.contextStats = res.context_stats || null;
     if (!chat.contextStats) updateContextStats(res.session, chat);
     const latest = state.globalSessions?.get(sessionId) || state.archiveRows.get(sessionId) || state.deletedRows.get(sessionId);
@@ -1971,6 +2103,19 @@
     renderTimeline(chat);
     refreshChatControls(chat);
     attachStream(sessionId, streamAfter, chat);
+    markReplyRead(chat);
+  }
+
+  function markReplyRead(chat) {
+    const session = chat.activeSession;
+    const eventId = chat.renderedReplyEventId;
+    if (document.visibilityState === "hidden" || !state.quotaVisible || !session || session.deleted_at ||
+        !eventId || eventId <= (session.read_reply_event_id || 0) || eventId === chat.readReplyRequest ||
+        (chat === secondary && (!state.secondaryOpen || !wideEnough()))) return;
+    chat.readReplyRequest = eventId;
+    patchMetadata(session.id, { read_reply_event_id: eventId }, { quiet: true }).finally(() => {
+      if (chat.readReplyRequest === eventId) chat.readReplyRequest = 0;
+    });
   }
 
   function createNewSessionDraft() {
@@ -2024,7 +2169,7 @@
 
   async function dismissErrors() {
     try {
-      const cwd = state.filterByCwd && state.workspaceCwd;
+      const cwd = listCwd();
       await bridge.request("POST", "/api/sessions/dismiss-errors", cwd ? { cwd } : {});
       await loadSessions();
     } catch (err) {
@@ -2136,7 +2281,7 @@
           const decision = await bridge.request("POST", "/api/route", {
             text,
             attachments,
-            cwd: state.workspaceCwd || ".",
+            cwd: state.projectCwd || state.taskDraft?.cwd || state.workspaceCwd || ".",
             mode,
           });
           if (token !== chat.openToken) return;
@@ -2157,10 +2302,14 @@
           model,
           effort,
           mode,
-          cwd: state.workspaceCwd || ".",
+          cwd: state.projectCwd || state.workspaceCwd || ".",
           title: text.slice(0, 64),
-          task_key: "",
+          task_key: state.taskDraft?.taskKey || "",
+          ...(state.taskDraft?.projectId && !state.projectCwd ? { project_id: state.taskDraft.projectId,
+            cwd: state.taskDraft.cwd || undefined } : {}),
         });
+        state.taskDraft = null;
+        loadProjects();
         session = created.session;
         if (token === chat.openToken) {
           chat.activeSession = session;
@@ -2693,23 +2842,55 @@
       const narrow = (shell.clientWidth ?? window.innerWidth) < 600;
       el.sidebar.classList.toggle(narrow ? "drawer-open" : "collapsed");
     });
-    el.filterCwd.addEventListener("click", () => {
-      state.filterByCwd = true;
-      el.filterCwd.classList.add("active");
-      el.filterAll.classList.remove("active");
+    let saved = bridge.getState().sidebarFilters;
+    if (bridge.kind === "web") {
+      try { saved = JSON.parse(localStorage.getItem("orch-sidebar-filters")); } catch (_err) {}
+    }
+    if (saved) {
+      state.projectCwd = typeof saved.projectCwd === "string" ? saved.projectCwd : "";
+      state.filterByCwd = saved.filterByCwd !== false;
+      state.hideSleeping = saved.hideSleeping === true;
+    }
+    function saveSidebarFilters() {
+      const sidebarFilters = { projectCwd: state.projectCwd, filterByCwd: state.filterByCwd,
+        hideSleeping: state.hideSleeping };
+      if (bridge.kind === "web") {
+        try { localStorage.setItem("orch-sidebar-filters", JSON.stringify(sidebarFilters)); } catch (_err) {}
+      } else {
+        bridge.setState({ ...bridge.getState(), sidebarFilters });
+      }
+    }
+    function paintScope() {
+      el.filterCwd.classList.toggle("active", !state.projectCwd && state.filterByCwd);
+      el.filterAll.classList.toggle("active", !state.projectCwd && !state.filterByCwd);
+      el.projectFilter.value = state.projectCwd;
+    }
+    function changeScope(projectCwd, filterByCwd) {
+      state.projectCwd = projectCwd;
+      state.filterByCwd = filterByCwd;
+      paintScope();
+      saveSidebarFilters();
+      scheduleSearch();
       Promise.all([loadSessions(), loadHistory()]).catch(() => {});
+    }
+    paintScope();
+    el.hideSleeping.checked = state.hideSleeping;
+    el.filterCwd.addEventListener("click", () => changeScope("", true));
+    el.filterAll.addEventListener("click", () => changeScope("", false));
+    el.projectFilter.addEventListener("focus", () => {
+      if (el.projectFilter.children.length < 2) loadProjects();
     });
-    el.filterAll.addEventListener("click", () => {
-      state.filterByCwd = false;
-      el.filterAll.classList.add("active");
-      el.filterCwd.classList.remove("active");
-      Promise.all([loadSessions(), loadHistory()]).catch(() => {});
+    el.projectFilter.addEventListener("change", () => changeScope(el.projectFilter.value, state.filterByCwd));
+    el.hideSleeping.addEventListener("change", () => {
+      state.hideSleeping = el.hideSleeping.checked;
+      saveSidebarFilters();
+      renderSessionList();
     });
     el.historySearch.addEventListener("input", () => {
       state.historyQuery = el.historySearch.value || "";
-      renderSessionList();
-      if (state.searchTimer) clearTimeout(state.searchTimer);
-      state.searchTimer = setTimeout(() => loadHistory().catch(() => {}), 250);
+      scheduleSearch();
+      clearTimeout(state.historyQueryTimer);
+      state.historyQueryTimer = setTimeout(() => loadHistory().catch(() => {}), 250);
     });
     el.historyProvider.addEventListener("change", () => {
       state.historyProviderFilter = el.historyProvider.value || "";
@@ -2757,6 +2938,8 @@
       if (bridge.kind === "web" && document.visibilityState === "visible" && state.unsubscribeGlobal) {
         subscribeSessionList();
       }
+      markReplyRead(state);
+      markReplyRead(secondary);
       scheduleQuotas();
     });
     el.btnAttachFile.addEventListener("click", () => addAttachmentFromEditor(false));
@@ -2822,6 +3005,8 @@
       } else if (eventName === "visibility") {
         state.quotaVisible = payload.visible;
         if (payload.visible && state.unsubscribeGlobal) subscribeSessionList();
+        markReplyRead(state);
+        markReplyRead(secondary);
         scheduleQuotas();
       }
     });
@@ -2841,6 +3026,10 @@
       state.quotaVisible = !cfg || cfg.visible !== false;
       state.workspaceCwd = (cfg && cfg.workspaceCwd) || "";
       state.taskTrackerUrl = (cfg?.taskTrackerUrl || "").replace(/\/+$/, "");
+      if (!token && taskKeyPattern.test(cfg?.taskKey || "")) {
+        state.taskDraft = { taskKey: cfg.taskKey, projectId: cfg.projectId || "", cwd: cfg.workspaceCwd };
+        if (cfg.workspaceCwd) state.projectCwd = cfg.workspaceCwd;
+      }
       if (bridge.kind === "web") {
         el.btnOpenTab.hidden = true;
         el.btnAttachFile.hidden = true;
@@ -2851,13 +3040,15 @@
       if (boot !== state.bootstrapToken) return;
       setConnDot("ok", "Локальный шлюз доступен");
       showBanner("", false);
-      await Promise.all([loadModels(), loadQuotas(), loadSessions(), loadHistory()]);
+      await Promise.all([loadModels(), loadQuotas(), loadSessions(), loadHistory(), loadProjects()]);
       if (boot !== state.bootstrapToken) return;
       let opening;
       if (token !== state.openToken || state.previewHistory || (token && !selectedId)) {
         updateControls();
       } else if (selectedId || cfg?.initialSessionId) {
         opening = openSession(selectedId || cfg.initialSessionId);
+      } else if (state.taskDraft) {
+        createNewSessionDraft();
       } else if (state.sessions.length) {
         opening = openSession(state.sessions[0].id);
       } else {

@@ -5,11 +5,12 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 from pathlib import Path
+import re
 import sqlite3
 import threading
 from time import monotonic as clock
 
-from .peer_tree import native_provider
+from .peer_tree import cwd_key, native_key, native_provider
 
 ACTIVE = ("starting", "working", "awaiting_permission")
 DELETED_RETENTION_DAYS = 30
@@ -25,6 +26,10 @@ SESSION_COLUMNS = {
     "context_chars": "INTEGER NOT NULL DEFAULT 0",
     "message_count": "INTEGER NOT NULL DEFAULT 0",
     "turn_count": "INTEGER NOT NULL DEFAULT 0",
+    "sleeping": "INTEGER NOT NULL DEFAULT 0 CHECK(sleeping IN (0,1))",
+    "slept_at": "TEXT NOT NULL DEFAULT ''",
+    "last_reply_event_id": "INTEGER NOT NULL DEFAULT 0",
+    "read_reply_event_id": "INTEGER NOT NULL DEFAULT 0",
 }
 GLOBAL_SESSION_FIELDS = ("id", "title", "provider", "model", "effort", "mode", "cwd", "task_key", "status",
                          "native_session_id", "created_at", "updated_at", "last_event_id", *SESSION_COLUMNS,
@@ -43,6 +48,22 @@ def stamp():
 
 def encode(value):
     return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+
+
+def project_id(cwd):
+    return "p_" + hashlib.sha256(cwd_key(cwd).encode("utf-8")).hexdigest()[:32]
+
+
+def folder_filter(redactor, cwd=None, project=None, column="cwd"):
+    filters, args = [], []
+    if cwd is not None:
+        paths = [cwd] if isinstance(cwd, str) else cwd
+        filters.append(f" AND {column} COLLATE NOCASE IN ({','.join('?' for _ in paths)})")
+        args.extend(redactor.redact_text(path) for path in paths)
+    if project is not None:
+        filters.append(f" AND orch_project_id({column})=?")
+        args.append(project)
+    return "".join(filters), args
 
 
 # Count stored text and nonempty tool/attachment payloads. Use the same SQL on
@@ -110,14 +131,17 @@ CREATE INDEX IF NOT EXISTS permissions_session ON pending_permissions(session_id
 
 
 class Store:
-    def __init__(self, path, redactor):
+    def __init__(self, path, redactor, *, host_id="local", epoch=""):
         self.redactor = redactor
+        self.host_id, self.epoch = host_id, epoch
         self.changed = threading.Condition()
         self.global_seq = 0
         self.global_events = deque(maxlen=256)
         self._outbox = []
         self.db = sqlite3.connect(str(Path(path)), check_same_thread=False)
         self.db.row_factory = sqlite3.Row
+        self.db.create_function("orch_redact", 1, redactor.redact_text, deterministic=True)
+        self.db.create_function("orch_project_id", 1, project_id, deterministic=True)
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(SCHEMA)
@@ -136,8 +160,69 @@ class Store:
                 self.db.execute("ALTER TABLE messages ADD COLUMN kind TEXT NOT NULL DEFAULT ''")
             self.db.execute("CREATE INDEX IF NOT EXISTS sessions_archived ON sessions(archived, cwd COLLATE NOCASE)")
             self.db.execute("CREATE INDEX IF NOT EXISTS sessions_deleted ON sessions(deleted_at, id) WHERE deleted_at<>''")
+            self.migrate_search()
         self.purge_expired_deleted()
         self.next_purge = clock() + 3600
+
+    def migrate_search(self):
+        if self.db.execute("SELECT 1 FROM sqlite_master WHERE name='messages_fts'").fetchone():
+            return
+        self.db.execute("CREATE VIRTUAL TABLE messages_fts USING fts5(text, session_id UNINDEXED, tokenize='unicode61')")
+        # Message rowids are positive. Title rowids are allocated separately, so
+        # vacuuming sessions cannot change the identity of a title in the index.
+        insert_title = ("INSERT INTO messages_fts(rowid,text,session_id) "
+                        "SELECT (SELECT coalesce(min(rowid),0)-1 FROM messages_fts WHERE rowid<0), "
+                        "orch_redact(new.title),new.id WHERE new.deleted_at='';")
+        insert_message = ("INSERT INTO messages_fts(rowid,text,session_id) "
+                          "SELECT new.id,orch_redact(new.text),new.session_id FROM sessions "
+                          "WHERE id=new.session_id AND deleted_at='';")
+        delete_title = "DELETE FROM messages_fts WHERE rowid<0 AND session_id=old.id;"
+        delete_message = "DELETE FROM messages_fts WHERE rowid=old.id;"
+        self.db.execute("INSERT INTO messages_fts(rowid,text,session_id) "
+                        "SELECT -rowid,orch_redact(title),id FROM sessions WHERE deleted_at=''")
+        self.db.execute("INSERT INTO messages_fts(rowid,text,session_id) "
+                        "SELECT m.id,orch_redact(m.text),m.session_id FROM messages m JOIN sessions s ON s.id=m.session_id "
+                        "WHERE s.deleted_at=''")
+        triggers = (
+            ("fts_session_insert AFTER INSERT ON sessions", insert_title),
+            ("fts_title_update AFTER UPDATE OF title ON sessions WHEN old.title<>new.title AND new.deleted_at='' "
+             "AND old.deleted_at=new.deleted_at", delete_title + insert_title),
+            ("fts_session_delete AFTER DELETE ON sessions", delete_title),
+            ("fts_session_trash AFTER UPDATE OF deleted_at ON sessions WHEN old.deleted_at='' AND new.deleted_at<>''",
+             delete_title + "DELETE FROM messages_fts WHERE rowid IN (SELECT id FROM messages WHERE session_id=old.id);"),
+            ("fts_session_restore AFTER UPDATE OF deleted_at ON sessions WHEN old.deleted_at<>'' AND new.deleted_at=''",
+             insert_title + "INSERT INTO messages_fts(rowid,text,session_id) "
+                            "SELECT id,orch_redact(text),session_id FROM messages WHERE session_id=new.id;"),
+            ("fts_message_insert AFTER INSERT ON messages", insert_message),
+            ("fts_message_update AFTER UPDATE OF text, session_id ON messages", delete_message + insert_message),
+            ("fts_message_delete AFTER DELETE ON messages", delete_message),
+        )
+        for header, body in triggers:
+            self.db.execute(f"CREATE TRIGGER {header} BEGIN {body} END")
+
+    def search(self, text, cwd, limit):
+        match = '"' + text.replace('"', '""') + '"'
+        scope, args = folder_filter(self.redactor, cwd, column="s.cwd")
+        rows = self.db.execute(
+            "SELECT s.id AS session_id,s.title,s.cwd,s.provider,s.native_session_id,s.updated_at,s.sleeping,"
+            "snippet(messages_fts,0,'','',' … ',24) AS snippet "
+            "FROM messages_fts JOIN sessions s ON s.id=messages_fts.session_id "
+            f"WHERE messages_fts MATCH ? AND s.deleted_at='' {scope} ORDER BY rank", (match, *args))
+        hits, sessions, natives = [], set(), set()
+        for row in rows:
+            alias = native_key(row["provider"], row["native_session_id"])
+            if row["session_id"] in sessions or alias in natives:
+                continue
+            sessions.add(row["session_id"])
+            if alias:
+                natives.add(alias)
+            hit = dict(row)
+            hit["snippet"] = hit["snippet"][:400]
+            hits.append({"source": "gateway", **hit})
+            if len(hits) == limit:
+                break
+        rows.close()
+        return hits, natives
 
     def purge_expired_deleted(self, retention_days=DELETED_RETENTION_DAYS, now=None):
         now = now or datetime.now(timezone.utc)
@@ -165,7 +250,7 @@ class Store:
                     yield
                 for kind, payload in self._outbox:
                     self.global_seq += 1
-                    self.global_events.append({"event_id": self.global_seq, "type": kind, "payload": payload})
+                    self.global_events.append(self.global_frame(kind, payload, self.global_seq))
             finally:
                 self._outbox.clear()
             self.changed.notify_all()
@@ -173,6 +258,10 @@ class Store:
     def global_event(self, kind, payload):
         # Publish only after the SQLite transaction commits.
         self._outbox.append((kind, self.redactor.value(payload)))
+
+    def global_frame(self, kind, payload, event_id):
+        return {"event_id": event_id, "host_id": self.host_id, "epoch": self.epoch, "seq": self.global_seq,
+                "type": kind, "payload": payload}
 
     def session_updated(self, session_id, archived_delta=0, deleted_delta=0):
         session = self.session(session_id)
@@ -209,29 +298,28 @@ class Store:
     def patch(self, session_id, fields):
         previous = self.session(session_id)
         safe = {**previous, **self.redactor.value(fields)}
-        attention_only = bool(fields) and fields.keys() <= {"attention_dismissed_at", "attention_dismissed_event_id"}
+        attention_only = bool(fields) and fields.keys() <= {"attention_dismissed_at", "attention_dismissed_event_id",
+                                                            "read_reply_event_id"}
         self.db.execute(
             "UPDATE sessions SET title=?,model=?,effort=?,mode=?,task_key=?,archived=?,deleted_at=?,status=?,"
-            "attention_dismissed_at=?,attention_dismissed_event_id=?,updated_at=? WHERE id=?",
+            "attention_dismissed_at=?,attention_dismissed_event_id=?,read_reply_event_id=?,updated_at=? WHERE id=?",
             (safe["title"], safe["model"], safe["effort"], safe["mode"], safe["task_key"], safe["archived"],
              safe["deleted_at"], safe["status"], safe["attention_dismissed_at"], safe["attention_dismissed_event_id"],
-             previous["updated_at"] if attention_only else stamp(), session_id),
+             safe["read_reply_event_id"], previous["updated_at"] if attention_only else stamp(), session_id),
         )
         old_archive = previous["archived"] and not previous["deleted_at"]
         new_archive = safe["archived"] and not safe["deleted_at"]
         return self.session_updated(session_id, int(new_archive) - int(old_archive),
                                     bool(safe["deleted_at"]) - bool(previous["deleted_at"]))
 
-    def list(self, cwd, limit, include_archived=False, before=None, only_deleted=False):
+    def list(self, cwd, limit, include_archived=False, before=None, only_deleted=False, project=None):
         self.maybe_purge()
         query = SESSION_WITH_PARENT + (" WHERE s.deleted_at<>''" if only_deleted else " WHERE s.deleted_at=''")
         order = "s.deleted_at" if only_deleted else "s.updated_at"
         if not only_deleted and not include_archived:
             query += " AND s.archived=0"
-        args = []
-        if cwd is not None:
-            query += " AND s.cwd=? COLLATE NOCASE"
-            args.append(self.redactor.redact_text(cwd))
+        scope, args = folder_filter(self.redactor, cwd, project, "s.cwd")
+        query += scope
         if before:
             query += f" AND ({order}, s.id) < (?, ?)"
             args.extend(before)
@@ -255,19 +343,25 @@ class Store:
                                "parent_session_id,parent_native_key,link_kind,archived FROM sessions WHERE deleted_at=''")
         return [dict(row) for row in rows]
 
-    def archived_count(self, cwd):
-        return self.folder_count("archived=1 AND deleted_at=''", cwd)
+    def project_sessions(self):
+        self.maybe_purge()
+        return self.db.execute(
+            "SELECT cwd,provider,native_session_id,deleted_at, NOT archived AND "
+            "(attention_dismissed_at='' OR last_event_id>attention_dismissed_event_id) AND "
+            "(status='error' OR last_reply_event_id>read_reply_event_id OR "
+            " EXISTS(SELECT 1 FROM pending_permissions p WHERE p.session_id=s.id AND p.decision IS NULL)) AS attention "
+            "FROM sessions s ORDER BY deleted_at,updated_at DESC,id DESC").fetchall()
 
-    def deleted_count(self, cwd):
-        return self.folder_count("deleted_at<>''", cwd)
+    def archived_count(self, cwd, project=None):
+        return self.folder_count("archived=1 AND deleted_at=''", cwd, project)
 
-    def folder_count(self, predicate, cwd):
+    def deleted_count(self, cwd, project=None):
+        return self.folder_count("deleted_at<>''", cwd, project)
+
+    def folder_count(self, predicate, cwd, project):
         query = "SELECT count(*) FROM sessions WHERE " + predicate
-        args = ()
-        if cwd is not None:
-            query += " AND cwd=? COLLATE NOCASE"
-            args = (self.redactor.redact_text(cwd),)
-        return self.db.execute(query, args).fetchone()[0]
+        scope, args = folder_filter(self.redactor, cwd, project)
+        return self.db.execute(query + scope, args).fetchone()[0]
 
     def dismiss_errors(self, cwd):
         with self.transaction():
@@ -302,7 +396,7 @@ class Store:
                    "pending_permissions": [self.permission_header(sid, json.loads(raw)) for sid, raw in pending],
                    "through_event_id": self.global_seq}
         cursor = after if after is not None and self.has_global_cursor(after) else self.global_seq
-        return {"event_id": cursor, "type": "snapshot", "payload": self.redactor.value(payload)}
+        return self.global_frame("snapshot", self.redactor.value(payload), cursor)
 
     def has_global_cursor(self, cursor):
         oldest_cursor = self.global_events[0]["event_id"] - 1 if self.global_events else self.global_seq
@@ -443,7 +537,8 @@ class Store:
         self.db.execute("UPDATE sessions SET context_tokens=? WHERE id=?", (tokens, session_id))
 
     def begin(self, session_id, turn_id, key, text, attachments, hashed=False):
-        self.db.execute("UPDATE sessions SET attention_dismissed_at='',attention_dismissed_event_id=0 WHERE id=?",
+        self.db.execute("UPDATE sessions SET attention_dismissed_at='',attention_dismissed_event_id=0,"
+                        "sleeping=0,slept_at='' WHERE id=?",
                         (session_id,))
         message_id = self.message(session_id, "user", text, attachments=attachments)
         self.db.execute("INSERT INTO idempotency_keys VALUES(?,?,?,?)",
@@ -470,6 +565,9 @@ class Store:
                                     "AND last_event_id<=attention_dismissed_event_id", (session_id,)).fetchone()
         self.db.execute("UPDATE sessions SET last_event_id=?,updated_at=? WHERE id=?", (event_id, now, session_id))
         if dismissed:
+            self.session_updated(session_id)
+        if kind == "turn_done" and payload.get("reply"):
+            self.db.execute("UPDATE sessions SET last_reply_event_id=? WHERE id=?", (event_id, session_id))
             self.session_updated(session_id)
 
     def events_after(self, session_id, after):

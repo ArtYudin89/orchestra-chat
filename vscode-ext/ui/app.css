@@ -203,7 +203,7 @@ html, body {
   padding: 0 6px 6px;
   border-bottom: 1px solid var(--border);
 }
-.sidebar-search input {
+.sidebar-search input[type="search"] {
   flex: 1;
   min-width: 0;
   background: var(--bg-input);
@@ -222,6 +222,21 @@ html, body {
   font-size: 11px;
   max-width: 84px;
 }
+.project-filters { align-items: center; padding-top: 6px; }
+.project-filters select { flex: 1; min-width: 0; max-width: none; }
+.project-filters label { display: inline-flex; gap: 3px; align-items: center; font-size: 11px; }
+.project-filters input { margin: 0; }
+.session-item.search-result {
+  display: block;
+  flex: none;
+  width: 100%;
+  background: transparent;
+  color: var(--fg);
+  text-align: start;
+  font: inherit;
+}
+.search-result .session-item-title { display: block; }
+.search-result .session-item-sub { display: block; overflow-wrap: anywhere; }
 .list-group-label {
   font-size: 10px;
   text-transform: uppercase;

@@ -1,4 +1,5 @@
 """Own session transitions, active turns and CLI lifetimes."""
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 from pathlib import Path
@@ -13,10 +14,10 @@ from .catalog import ANTIGRAVITY_MODEL_LABELS, LABELS, SUPPORTED, permission_mod
 from .history import IMPORT_LIMIT, History, history_settings, is_antigravity_ide, native_provider
 from .kimi_client import KimiClient
 from .locks import KIMI_PROVIDER, ProviderBusy
-from .peer_tree import TASK_KEY
+from .peer_tree import TASK_KEY, native_key
 from .process import Cancelled, ClientError
 from . import refusal as safety
-from .store import ACTIVE, ApiError, encode, stamp
+from .store import ACTIVE, ApiError, encode, project_id, stamp
 
 
 LOG = logging.getLogger("gateway")
@@ -30,6 +31,7 @@ BUSY = "Сессия занята активным ходом."
 REROUTE_QUEUE = "q_reroute_"
 REROUTE_POLL = 20
 REROUTE_WAIT = 4 * 3600
+DEFAULT_AUTOSLEEP_SEC = 1800
 PRINT_CLIENTS = {"claude": claude_client.run, "codex": codex_client.run, "qwen": qwen_client.run,
                  "factory": droid_client.run, "glm-zai": droid_client.run}
 
@@ -126,6 +128,7 @@ class Turn:
         self.provider = session["provider"]
         self.context_tokens = 0
         self.request = {}
+        self.sleep_retry_at = ""
 
     def record_usage(self, usage, *, fallback=False):
         if not isinstance(usage, dict) or fallback and self.context_tokens:
@@ -241,16 +244,20 @@ class Turn:
                     self.store.message(self.session_id, "system", interrupted, kind="error")
             if reason == "error":
                 self.store.event(self.session_id, self.id, "error", {"message": detail})
+                if self.sleep_retry_at:
+                    self.store.db.execute("UPDATE sessions SET sleeping=1,slept_at=? WHERE id=?",
+                                          (self.sleep_retry_at, self.session_id))
             status = {"end_turn": "idle", "cancelled": "stopped", "error": "error"}[reason]
             self.store.status(self.session_id, self.id, status, detail)
             if interrupted and has_text:
                 self.store.event(self.session_id, self.id, "notice", {"message": interrupted})
-            self.store.event(self.session_id, self.id, "turn_done", {**result, "message_id": message_id})
+            self.store.event(self.session_id, self.id, "turn_done", {**result, "message_id": message_id,
+                                                                   "reply": has_text or bool(final_tools and reason == "end_turn")})
         return reason
 
 
 class Manager:
-    def __init__(self, store, catalog, locks, *, peer_links_path=None):
+    def __init__(self, store, catalog, locks, *, peer_links_path=None, autosleep_sec=DEFAULT_AUTOSLEEP_SEC):
         self.store, self.catalog, self.locks = store, catalog, locks
         self.history = History(store, peer_links_path=peer_links_path)
         self.turns = {}
@@ -261,6 +268,12 @@ class Manager:
         self.waiters = set()
         self.reroute_wake = threading.Condition()
         self.reroute_epoch = 0
+        self.autosleep_stop = threading.Event()
+        self.autosleep_worker = None
+        self.autosleep_sec = autosleep_sec
+        if autosleep_sec:
+            self.autosleep_worker = threading.Thread(target=self.autosleep, name="gateway-autosleep", daemon=True)
+            self.autosleep_worker.start()
 
     def session_fields(self, data, *, title="Новая сессия", allow_missing_cwd=False):
         provider = field(data, "provider")
@@ -290,6 +303,21 @@ class Manager:
                 raise ApiError(400, f"Для модели {model} в {LABELS[provider]} такое усилие недоступно. {detail}")
 
     def create(self, data):
+        if "project_id" in data:
+            key = field(data, "project_id", limit=34)
+            if not re.fullmatch(r"p_[0-9a-f]{32}", key):
+                raise ApiError(400, "Некорректный project_id.")
+            if "cwd" in data:
+                if project_id(workspace(data["cwd"])) != key:
+                    raise ApiError(400, "Папка не соответствует project_id.")
+            else:
+                projects, indexing = self.projects()
+                project = next((item for item in projects if item["project_id"] == key), None)
+                if project is None:
+                    if indexing:
+                        raise ApiError(503, "Индекс проектов обновляется.")
+                    raise ApiError(404, "Проект не найден.")
+                data = {**data, "cwd": project["cwd"]}
         fields = self.session_fields(data)
         parent = field(data, "parent_session_id", limit=34)
         native = field(data, "parent_native_key", limit=280)
@@ -306,6 +334,61 @@ class Manager:
             if parent:
                 self.store.session(parent)
             return self.store.create(identifier("s_"), fields)
+
+    def projects(self):
+        with self.store.changed:
+            sessions = self.store.project_sessions()
+        index, indexing = self.history.tree_index(True)
+        projects, aliases = {}, set()
+
+        def count(cwd, attention=0):
+            if not cwd:
+                return
+            key = project_id(cwd)
+            if key not in projects:
+                folder = Path(cwd)
+                is_git = folder.is_absolute() and any((parent / ".git").exists()
+                                                      for parent in (folder, *folder.parents))
+                projects[key] = {"project_id": key, "cwd": cwd, "name": folder.name or cwd, "is_git": is_git,
+                                 "session_count": 0, "attention_count": 0}
+            projects[key]["session_count"] += 1
+            projects[key]["attention_count"] += attention
+
+        for row in sessions:
+            alias = native_key(row["provider"], row["native_session_id"])
+            if not row["deleted_at"]:
+                count(row["cwd"], row["attention"])
+            if alias:
+                aliases.add(alias)
+        for _, _, item in index.values():
+            if native_key(item["provider"], item["native_id"]) not in aliases:
+                count(item["cwd"])
+        return sorted(projects.values(), key=lambda item: (item["name"].casefold(), item["cwd"])), indexing
+
+    def search(self, text, cwd, limit, offset=0):
+        if not text or self.store.redactor.redact_text(text) != text:
+            return {"items": []}, False
+        with self.store.changed:
+            items, excluded = self.store.search(text, cwd, limit)
+            if len(items) >= limit:
+                return {"items": items}, False
+            linked = {}
+            for row in self.store.db.execute("SELECT id,provider,native_session_id,sleeping,deleted_at FROM sessions "
+                                             "WHERE native_session_id<>'' ORDER BY deleted_at,updated_at DESC,id DESC"):
+                alias = native_key(row["provider"], row["native_session_id"])
+                if not row["deleted_at"]:
+                    linked.setdefault(alias, row)
+                elif alias not in linked:
+                    excluded.add(alias)
+        page, indexing = self.history.page(cwd=cwd, q=text, limit=limit - len(items),
+                                           full_text=True, excluded=excluded, offset=offset)
+        if offset:
+            items = []
+        for hit in page["items"]:
+            session = linked.get(native_key(hit["provider"], hit["native_id"]))
+            items.append({**hit, "session_id": session["id"] if session else "", "sleeping": session["sleeping"] if session else 0,
+                          "native_session_id": hit["native_id"]})
+        return {"items": items, "next_offset": page["next_offset"]}, indexing
 
     def open_history(self, source, native_id, data):
         path, item = self.history.lookup(source, native_id)
@@ -405,7 +488,8 @@ class Manager:
             self.available(session_id)
             session = self.writable_chat(session_id)
             changes_settings = bool({"model", "effort", "mode"}.intersection(data))
-            if session["status"] in ACTIVE and data.keys() - {"title", "task_key", "archived", "attention_dismissed"}:
+            if session["status"] in ACTIVE and data.keys() - {"title", "task_key", "archived", "attention_dismissed",
+                                                               "read_reply_event_id"}:
                 raise ApiError(409, BUSY)
             fields = settings(data, session, session["provider"]) if changes_settings else {}
             if "title" in data:
@@ -420,6 +504,11 @@ class Manager:
                     raise ApiError(400, "Некорректное поле attention_dismissed.")
                 fields.update(attention_dismissed_at=stamp() if dismissed else "",
                               attention_dismissed_event_id=session["last_event_id"] if dismissed else 0)
+            if "read_reply_event_id" in data:
+                seen = data["read_reply_event_id"]
+                if type(seen) is not int or not 0 <= seen <= session["last_reply_event_id"]:
+                    raise ApiError(400, "Некорректное поле read_reply_event_id.")
+                fields["read_reply_event_id"] = max(seen, session["read_reply_event_id"])
             if "model" in data and session["provider"] == "antigravity" and fields["model"] in ANTIGRAVITY_MODEL_LABELS and "effort" not in data:
                 fields["effort"] = ""
             if "model" in data or "effort" in data:
@@ -611,8 +700,13 @@ class Manager:
                     client.run(session, turn, prompt)
                 except ClientError as exc:
                     message = str(exc).lower()
-                    if not session["native_session_id"] or not any(method in message for method in ("session/load", "session/resume")) or not (
-                            "belongs to another app" in message or "session not found" in message):
+                    restoring = any(method in message for method in ("session/load", "session/resume"))
+                    if restoring and session["sleeping"]:
+                        turn.sleep_retry_at = session["slept_at"]
+                        raise
+                    if not session["native_session_id"] or not restoring or not (
+                        "belongs to another app" in message or "session not found" in message
+                    ):
                         raise
                     self.close_acp(session_id)
                     with self.store.transaction():
@@ -908,6 +1002,39 @@ class Manager:
             with self.store.changed:
                 self.waiters.discard(threading.current_thread())
 
+    def sleep(self, session_id, *, cutoff=None):
+        with self.store.changed:
+            self.available(session_id)
+            session = self.writable_chat(session_id)
+            if (session["status"] in ACTIVE or session_id in self.turns or session_id in self.immediate
+                    or self.store.queue_row(session_id) or self.store.db.execute(
+                        "SELECT 1 FROM pending_permissions WHERE session_id=? AND decision IS NULL LIMIT 1",
+                        (session_id,)).fetchone()):
+                raise ApiError(409, "Есть активный ход, сообщения в очереди или запрос разрешения.")
+            if session["sleeping"] or (cutoff is not None and (session_id not in self.acp
+                    or session["status"] != "idle" or session["updated_at"] > cutoff)):
+                return session
+            self.close_acp(session_id)
+            with self.store.transaction():
+                self.store.db.execute("UPDATE sessions SET sleeping=1,slept_at=? WHERE id=?", (stamp(), session_id))
+                return self.store.session_updated(session_id)
+
+    def autosleep(self):
+        interval = min(60, max(1, self.autosleep_sec / 2))
+        while not self.autosleep_stop.wait(interval):
+            cutoff = (datetime.now(timezone.utc) - timedelta(seconds=self.autosleep_sec)).isoformat(timespec="microseconds")
+            with self.store.changed:
+                candidates = list(self.acp)
+            for session_id in candidates:
+                if self.autosleep_stop.is_set():
+                    return
+                try:
+                    self.sleep(session_id, cutoff=cutoff)
+                except ApiError:
+                    continue  # The chat may have started a turn or been moved to trash.
+                except Exception as exc:
+                    LOG.error("Сбой автосна (%s).", type(exc).__name__)
+
     def close_acp(self, session_id):
         client = self.acp.pop(session_id, None)
         if client:
@@ -985,6 +1112,7 @@ class Manager:
                 self.deleting.remove(session_id)
 
     def stop(self):
+        self.autosleep_stop.set()
         self.history.close()
         with self.store.changed:
             self.closed = True
@@ -994,6 +1122,8 @@ class Manager:
             self.store.changed.notify_all()
             waiters = list(self.waiters)
         self.wake_reroutes()
+        if self.autosleep_worker:
+            self.autosleep_worker.join()
         for turn in turns:
             turn.thread.join(timeout=10)
         for thread in waiters:
