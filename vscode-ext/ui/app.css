@@ -710,6 +710,92 @@ html, body {
 .comparison-versions section { min-width: 0; }
 .comparison-versions h3 { font-size: 12px; color: var(--fg-muted); }
 .comparison-versions pre { padding: 8px; overflow: auto; background: var(--code-bg); font-family: var(--font-mono); }
+
+.draft-worktree {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  padding: 0 8px 4px;
+  font-size: 12px;
+}
+.draft-worktree label { display: inline-flex; align-items: center; gap: 4px; }
+.draft-worktree input { accent-color: var(--accent); }
+.draft-worktree .muted, .stage-dialog .muted { color: var(--fg-muted); }
+.worktree-branch {
+  max-width: 24ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+}
+.stage-dialog {
+  width: min(560px, calc(100vw - 24px));
+  max-height: min(82vh, 730px);
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-elev);
+  color: var(--fg);
+}
+.stage-dialog::backdrop { background: rgb(0 0 0 / 48%); }
+.stage-dialog header, .stage-dialog footer {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.stage-dialog header { justify-content: space-between; margin-bottom: 8px; }
+.stage-dialog header strong { min-width: 0; overflow-wrap: anywhere; }
+.stage-dialog footer { justify-content: flex-end; margin-top: 8px; }
+.stage-dialog p { margin: 6px 0; overflow-wrap: anywhere; }
+.stage-dialog p:empty { display: none; }
+.stage-dialog textarea, .stage-dialog select {
+  display: block;
+  width: 100%;
+  padding: 6px 8px;
+  color: var(--fg);
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  font: inherit;
+}
+.stage-dialog textarea { resize: vertical; }
+.stage-dialog select { padding: 3px 6px; }
+.stage-dialog :focus-visible, .draft-worktree :focus-visible { outline: 1px solid var(--link); outline-offset: 1px; }
+.stage-form { display: grid; gap: 8px; }
+.race-candidates { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: 8px; }
+.race-candidates fieldset { display: grid; min-width: 0; gap: 6px; margin: 0; border: 1px solid var(--border); }
+.race-candidates label { display: grid; gap: 2px; }
+.worktree-blockers { max-height: 45vh; overflow: auto; overflow-wrap: anywhere; }
+.worktree-blockers ul, #diff-files ul { margin: 4px 0 10px; padding-inline-start: 22px; }
+.diff-dialog { width: min(850px, calc(100vw - 24px)); }
+.diff-dialog[open] { display: flex; flex-direction: column; }
+.diff-scroll { min-height: 0; overflow: auto; }
+.diff-scroll details { border-top: 1px solid var(--border); }
+.diff-scroll summary { padding: 6px 4px; cursor: pointer; overflow-wrap: anywhere; }
+.diff-lines { overflow: auto; background: var(--code-bg); }
+.diff-boundary { padding: 3px 4px; color: var(--fg-muted); font: 11px var(--font-mono); }
+.diff-line {
+  display: grid;
+  grid-template-columns: 5ch 5ch minmax(max-content, 1fr);
+  width: 100%;
+  padding: 2px 4px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: 12px var(--font-mono);
+  text-align: start;
+  white-space: pre;
+}
+button.diff-line { cursor: pointer; }
+button.diff-line:hover { background: var(--bg-input); }
+.diff-line:focus-visible { outline-offset: -2px; }
+.diff-line span:nth-child(-n+2) { color: var(--fg-muted); font-variant-numeric: tabular-nums; }
+.diff-add span:last-child { color: var(--ok); }
+.diff-remove span:last-child { color: var(--danger); }
+.diff-note { display: block; margin-top: 8px; overflow-wrap: anywhere; }
+.diff-notes:not(:empty) { padding: 2px 4px 6px; border-top: 1px solid var(--border); }
 @container orchestra (max-width: 599px) {
   .sidebar { display: none; position: absolute; inset: 0; z-index: 2; width: 100% !important; }
   .sidebar.drawer-open { display: flex; }

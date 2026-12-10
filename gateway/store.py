@@ -14,6 +14,7 @@ from .peer_tree import cwd_key, native_key, native_provider
 
 ACTIVE = ("starting", "working", "awaiting_permission")
 DELETED_RETENTION_DAYS = 30
+WORKTREE_COLUMNS = ("worktree_path", "worktree_branch", "worktree_base_sha", "worktree_repo_root", "race_group_id")
 SESSION_COLUMNS = {
     "deleted_at": "TEXT NOT NULL DEFAULT ''",
     "attention_dismissed_at": "TEXT NOT NULL DEFAULT ''",
@@ -30,16 +31,19 @@ SESSION_COLUMNS = {
     "slept_at": "TEXT NOT NULL DEFAULT ''",
     "last_reply_event_id": "INTEGER NOT NULL DEFAULT 0",
     "read_reply_event_id": "INTEGER NOT NULL DEFAULT 0",
+    **dict.fromkeys(WORKTREE_COLUMNS, "TEXT NOT NULL DEFAULT ''"),
 }
+PROJECT_CWD = "coalesce(nullif(worktree_repo_root,''),cwd)"
 GLOBAL_SESSION_FIELDS = ("id", "title", "provider", "model", "effort", "mode", "cwd", "task_key", "status",
                          "native_session_id", "created_at", "updated_at", "last_event_id", *SESSION_COLUMNS,
                          "context_tokens_est")
 
 
 class ApiError(Exception):
-    def __init__(self, status, message):
+    def __init__(self, status, message, **details):
         super().__init__(message)
         self.status = status
+        self.details = details
 
 
 def stamp():
@@ -75,6 +79,7 @@ MESSAGE_CHARS = ("length(coalesce(text,'')) + length(coalesce(thinking,'')) + "
 
 def session_row(row):
     session = dict(row)
+    session["project_cwd"] = session["worktree_repo_root"] or session["cwd"]
     session["context_tokens_est"] = session["context_tokens"] or round(session["context_chars"] / 3.5)
     session["parent_gateway_id"] = session["parent_session_id"]
     session["link_confidence"] = "exact" if session["parent_session_id"] or session["parent_native_key"] else ""
@@ -202,9 +207,9 @@ class Store:
 
     def search(self, text, cwd, limit):
         match = '"' + text.replace('"', '""') + '"'
-        scope, args = folder_filter(self.redactor, cwd, column="s.cwd")
+        scope, args = folder_filter(self.redactor, cwd, column=PROJECT_CWD)
         rows = self.db.execute(
-            "SELECT s.id AS session_id,s.title,s.cwd,s.provider,s.native_session_id,s.updated_at,s.sleeping,"
+            f"SELECT s.id AS session_id,s.title,{PROJECT_CWD} AS cwd,s.provider,s.native_session_id,s.updated_at,s.sleeping,"
             "snippet(messages_fts,0,'','',' … ',24) AS snippet "
             "FROM messages_fts JOIN sessions s ON s.id=messages_fts.session_id "
             f"WHERE messages_fts MATCH ? AND s.deleted_at='' {scope} ORDER BY rank", (match, *args))
@@ -229,7 +234,7 @@ class Store:
         utc = now.astimezone(timezone.utc) if now.tzinfo else now.replace(tzinfo=timezone.utc)
         cutoff = utc - timedelta(days=retention_days)
         with self.transaction():
-            rows = self.db.execute("SELECT id FROM sessions WHERE deleted_at<>'' AND deleted_at<=?",
+            rows = self.db.execute("SELECT id FROM sessions WHERE deleted_at<>'' AND deleted_at<=? AND worktree_path=''",
                                    (cutoff.isoformat(timespec="microseconds"),)).fetchall()
             for row in rows:
                 self.delete(row["id"])
@@ -271,7 +276,7 @@ class Store:
 
     @staticmethod
     def session_metadata(session):
-        return {key: session[key] for key in GLOBAL_SESSION_FIELDS}
+        return {key: session[key] for key in (*GLOBAL_SESSION_FIELDS, "project_cwd")}
 
     def close(self):
         with self.changed:
@@ -288,12 +293,18 @@ class Store:
         now = stamp()
         self.db.execute(
             "INSERT INTO sessions(id,title,provider,model,effort,mode,cwd,task_key,status,created_at,updated_at,"
-            "parent_session_id,parent_native_key,link_kind,archived) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "parent_session_id,parent_native_key,link_kind,archived,"
+            f"{','.join(WORKTREE_COLUMNS)}) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (session_id, fields["title"], fields["provider"], fields["model"], fields["effort"],
              fields["mode"], fields["cwd"], fields["task_key"], "idle", now, now, fields.get("parent_session_id", ""),
-             fields.get("parent_native_key", ""), fields.get("link_kind", ""), fields.get("archived", 0)),
+             fields.get("parent_native_key", ""), fields.get("link_kind", ""), fields.get("archived", 0),
+             *(fields.get(key, "") for key in WORKTREE_COLUMNS)),
         )
         return self.session_updated(session_id, int(fields.get("archived", 0)))
+
+    def clear_worktree(self, session_id):
+        self.db.execute("UPDATE sessions SET worktree_path='', updated_at=? WHERE id=?", (stamp(), session_id))
+        return self.session_updated(session_id)
 
     def patch(self, session_id, fields):
         previous = self.session(session_id)
@@ -318,7 +329,7 @@ class Store:
         order = "s.deleted_at" if only_deleted else "s.updated_at"
         if not only_deleted and not include_archived:
             query += " AND s.archived=0"
-        scope, args = folder_filter(self.redactor, cwd, project, "s.cwd")
+        scope, args = folder_filter(self.redactor, cwd, project, "coalesce(nullif(s.worktree_repo_root,''),s.cwd)")
         query += scope
         if before:
             query += f" AND ({order}, s.id) < (?, ?)"
@@ -346,7 +357,7 @@ class Store:
     def project_sessions(self):
         self.maybe_purge()
         return self.db.execute(
-            "SELECT cwd,provider,native_session_id,deleted_at, NOT archived AND "
+            f"SELECT {PROJECT_CWD} AS cwd,provider,native_session_id,deleted_at, NOT archived AND "
             "(attention_dismissed_at='' OR last_event_id>attention_dismissed_event_id) AND "
             "(status='error' OR last_reply_event_id>read_reply_event_id OR "
             " EXISTS(SELECT 1 FROM pending_permissions p WHERE p.session_id=s.id AND p.decision IS NULL)) AS attention "
@@ -360,7 +371,7 @@ class Store:
 
     def folder_count(self, predicate, cwd, project):
         query = "SELECT count(*) FROM sessions WHERE " + predicate
-        scope, args = folder_filter(self.redactor, cwd, project)
+        scope, args = folder_filter(self.redactor, cwd, project, PROJECT_CWD)
         return self.db.execute(query + scope, args).fetchone()[0]
 
     def dismiss_errors(self, cwd):
@@ -368,7 +379,7 @@ class Store:
             query = ("SELECT id FROM sessions WHERE status='error' AND archived=0 AND deleted_at='' "
                      "AND (attention_dismissed_at='' OR last_event_id>attention_dismissed_event_id)")
             if cwd is not None:
-                query += " AND cwd=? COLLATE NOCASE"
+                query += f" AND {PROJECT_CWD}=? COLLATE NOCASE"
             ids = [row[0] for row in self.db.execute(query, () if cwd is None else (self.redactor.redact_text(cwd),))]
             now = stamp()
             self.db.executemany("UPDATE sessions SET attention_dismissed_at=?,attention_dismissed_event_id=last_event_id "
@@ -622,6 +633,6 @@ class Store:
         for child in children:
             self.session_updated(child["id"])
         self.db.execute("DELETE FROM sessions WHERE id=?", (session_id,))
-        self.global_event("session_deleted", {"session_id": session_id, "cwd": session["cwd"],
+        self.global_event("session_deleted", {"session_id": session_id, "cwd": session["project_cwd"],
                                               "archived_delta": -int(session["archived"] and not session["deleted_at"]),
                                               "deleted_delta": -int(bool(session["deleted_at"]))})

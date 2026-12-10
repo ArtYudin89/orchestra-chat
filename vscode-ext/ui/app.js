@@ -162,6 +162,16 @@
   const splitToggle = byId("btn-split-view");
   const secondaryPane = byId("secondary-pane");
   const splitResizer = byId("split-resizer");
+  const worktreeChoice = byId("new-worktree");
+  const raceButton = byId("btn-race");
+  const raceDialog = byId("race-dialog");
+  const diffDialog = byId("diff-dialog");
+  const removeDialog = byId("worktree-remove-dialog");
+  const reviews = new Map();
+  let draftGit = null;
+  let raceDraft = null;
+  let activeReview = null;
+  let removal = null;
   const secondary = { view: {
     timeline: byId("secondary-timeline"), welcome: byId("secondary-welcome"),
     btnScrollBottom: byId("btn-secondary-scroll-bottom"), banner: byId("secondary-banner"),
@@ -261,7 +271,7 @@
 
   function canRetry(chat = state) {
     // After a reroute the request lives on in the linked chat; a retry would only hit the filter again.
-    return chat.activeSession?.status === "error" && !chat.activeSession.deleted_at &&
+    return chat.activeSession?.status === "error" && !chat.activeSession.deleted_at && !worktreeRemoved(chat.activeSession) &&
       !chat.retrying && chat.messages.some((m) => m.role === "user") &&
       !(chat.refusalFallback && (chat.refusalFallback.session_id || chat.refusalFallback.target_removed));
   }
@@ -285,6 +295,9 @@
   function updateControls() {
     const busy = isSessionBusy();
     const deleted = Boolean(state.activeSession?.deleted_at);
+    const copyRemoved = worktreeRemoved(state.activeSession);
+    renderDraftWorktree();
+    renderWorktreeHeader(state);
     renderDeletedBar(state);
     updateDismissButton(state);
     if (state.retryButton) state.retryButton.hidden = !canRetry() || state.messages.at(-1)?.role !== "system";
@@ -293,17 +306,17 @@
     const saving = state.activeSession && state.savingSettings.has(state.activeSession.id);
     const inPreview = Boolean(state.previewHistory && !state.activeSession);
     el.btnStop.hidden = !busy;
-    el.btnSend.disabled = deleted || inPreview || Boolean(saving) || Boolean(state.openingId);
+    el.btnSend.disabled = deleted || copyRemoved || inPreview || Boolean(saving) || Boolean(state.openingId);
     el.btnSend.textContent = busy ? "В очередь" : "Отправить";
     el.btnNow.hidden = !busy;
-    el.inputText.disabled = deleted || inPreview || Boolean(state.openingId);
-    byId("btn-attach-menu").disabled = deleted;
+    el.inputText.disabled = deleted || copyRemoved || inPreview || Boolean(state.openingId);
+    byId("btn-attach-menu").disabled = deleted || copyRemoved;
     el.selProvider.disabled = Boolean(state.activeSession);
     el.selModel.disabled = busy || Boolean(saving) || el.selProvider.value === "auto";
     el.selEffort.disabled = busy || Boolean(saving) || el.selProvider.value === "auto" || (el.selEffort.children.length === 1 && !el.selEffort.value);
     el.selMode.disabled = busy || Boolean(saving) || !el.selMode.children.length;
 
-    el.btnHandoff.hidden = !state.activeSession || deleted || busy || state.messages.length === 0;
+    el.btnHandoff.hidden = !state.activeSession || deleted || copyRemoved || busy || state.messages.length === 0;
     if (el.btnHandoff.hidden) {
       el.handoffBar.hidden = true;
     }
@@ -1014,7 +1027,7 @@
     if (state.editing && state.editing.host !== el.metaEditor) return;
     el.sessionList.innerHTML = "";
     const scope = folderKey(listCwd());
-    const tree = R.buildSessionTree({ sessions: state.sessions.filter((s) => !scope || folderKey(s.cwd) === scope),
+    const tree = R.buildSessionTree({ sessions: state.sessions.filter((s) => !scope || folderKey(s.project_cwd || s.cwd) === scope),
       historyItems: state.historyItems.filter((s) => !scope || folderKey(s.cwd) === scope),
       activePeerRuns: state.activePeerRuns.filter((r) => !scope || folderKey(r.cwd) === scope),
       filters: { q: state.historyQuery, provider: state.historyProviderFilter, listMode: state.listMode,
@@ -1590,7 +1603,7 @@
     const folder = folderKey(listCwd());
     const rows = state.listMode === "deleted" ? state.deletedRows :
       state.listMode === "archive" ? state.archiveRows : state.globalSessions;
-    state.sessions = [...rows.values()].filter((s) => !folder || folderKey(s.cwd) === folder).map((s) => {
+    state.sessions = [...rows.values()].filter((s) => !folder || folderKey(s.project_cwd || s.cwd) === folder).map((s) => {
       const linked = state.sessionLinks.get(s.id);
       if (!linked?.link_kind || (s.link_kind && s.link_kind !== linked.link_kind)) return s;
       return { ...linked, ...s, link_kind: s.link_kind || linked.link_kind,
@@ -1692,11 +1705,11 @@
       }
     }
     if (p.archived_delta) {
-      const cwd = folderKey(session?.cwd || p.cwd);
+      const cwd = folderKey(session?.project_cwd || session?.cwd || p.cwd);
       state.archiveCounts.set(cwd, Math.max(0, (state.archiveCounts.get(cwd) || 0) + p.archived_delta));
     }
     if (p.deleted_delta) {
-      const cwd = folderKey(session?.cwd || p.cwd);
+      const cwd = folderKey(session?.project_cwd || session?.cwd || p.cwd);
       state.deletedCounts.set(cwd, Math.max(0, (state.deletedCounts.get(cwd) || 0) + p.deleted_delta));
       if (session?.native_session_id) loadHistory().catch(() => {});
     }
@@ -1836,6 +1849,7 @@
       if (token !== state.projectRequest || !Array.isArray(res?.projects)) return;
       if (state.taskDraft?.projectId && !state.taskDraft.cwd) {
         state.taskDraft.cwd = res.projects.find((project) => project.project_id === state.taskDraft.projectId)?.cwd;
+        if (state.taskDraft.cwd) refreshDraftGit();
       }
       const placeholder = document.createElement("option");
       placeholder.value = "";
@@ -1859,6 +1873,414 @@
         setTimeout(() => { if (token === state.projectRequest) loadProjects(attempt + 1); }, 2500);
       }
     } catch (_err) {} // Older gateways still support the workspace scope buttons.
+  }
+
+  function draftCwd() {
+    return state.projectCwd || state.taskDraft?.cwd || state.workspaceCwd || ".";
+  }
+
+  function renderDraftWorktree() {
+    byId("draft-worktree").hidden = Boolean(state.activeSession || state.previewHistory || state.openingId);
+    const loaded = draftGit?.cwd === draftCwd() ? draftGit : null;
+    const git = loaded?.is_git === true;
+    const available = state.models.filter((item) => item.supported && item.available);
+    worktreeChoice.disabled = !git;
+    raceButton.disabled = !git || !available.length || !wideEnough();
+    byId("worktree-hint").textContent = !loaded || loaded.pending ? "Проверяю папку…" :
+      loaded.error || (!git ? (loaded.reason?.includes("HEAD") ? loaded.reason : "Папка без git: файлы общие") :
+        !wideEnough() ? "Для гонки расширьте панель до двух колонок." : "");
+  }
+
+  async function refreshDraftGit(recheck = false) {
+    const cwd = draftCwd();
+    if (draftGit?.cwd === cwd && (!recheck || draftGit.pending)) return;
+    worktreeChoice.checked = false;
+    const check = { cwd, pending: true };
+    draftGit = check;
+    renderDraftWorktree();
+    try {
+      const result = await bridge.request("GET", "/api/projects/git?" + new URLSearchParams({ cwd }));
+      Object.assign(check, result);
+    } catch (_err) {
+      check.error = "Не удалось проверить папку для отдельной копии.";
+    } finally {
+      check.pending = false;
+      if (draftGit === check) renderDraftWorktree();
+    }
+  }
+
+  function worktreeRemoved(session) {
+    return Boolean(session?.worktree_base_sha && !session.worktree_path);
+  }
+
+  function renderWorktreeHeader(chat) {
+    const session = chat.activeSession;
+    const prefix = chat === secondary ? "secondary-" : "";
+    const branch = byId(prefix + "worktree-branch");
+    branch.hidden = !session?.worktree_branch;
+    branch.textContent = worktreeRemoved(session) ? "Копия удалена" : session?.worktree_branch || "";
+    branch.title = session?.worktree_branch || "";
+    byId("btn-" + prefix + "remove-worktree").hidden = !session?.worktree_path;
+    byId("btn-" + prefix + "diff").hidden = !session || worktreeRemoved(session);
+  }
+
+  function option(value, label) {
+    const element = document.createElement("option");
+    element.value = value;
+    element.textContent = label;
+    return element;
+  }
+
+  function raceSelect(side, field) {
+    return byId("sel-race-" + side + "-" + field);
+  }
+
+  function fillRaceModels(side) {
+    const provider = raceSelect(side, "provider").value;
+    const entry = state.models.find((item) => item.provider === provider);
+    const select = raceSelect(side, "model");
+    const models = entry?.models || [];
+    select.replaceChildren(...(models.length ? models.map((model) => option(model.id, model.label || model.id))
+      : [option(entry?.default_model || "", entry?.default_model || "Модель по умолчанию")]));
+    if (models.some((model) => model.id === entry.default_model)) select.value = entry.default_model;
+  }
+
+  function openRace() {
+    if (raceButton.disabled || raceDraft?.busy) return;
+    const cwd = draftCwd();
+    const providers = state.models.filter((item) => item.supported && item.available);
+    for (const [index, side] of ["left", "right"].entries()) {
+      const select = raceSelect(side, "provider");
+      select.replaceChildren(...providers.map((item) => option(item.provider, item.label || item.provider)));
+      select.value = (providers[index] || providers[0]).provider;
+      fillRaceModels(side);
+    }
+    raceDraft = { cwd, taskDraft: state.taskDraft, openToken: state.openToken, composerText: el.inputText.value };
+    byId("race-prompt").value = raceDraft.composerText;
+    byId("race-status").textContent = cwd === "." ? "" : cwd;
+    raceDialog.showModal();
+  }
+
+  async function startRace(event) {
+    event.preventDefault();
+    if (!raceDraft || raceDraft.busy) return;
+    const prompt = byId("race-prompt").value.trim();
+    const status = byId("race-status");
+    if (!prompt) return;
+    if (!wideEnough()) {
+      status.textContent = "Расширьте панель до двух колонок.";
+      return;
+    }
+    const run = raceDraft;
+    const candidates = ["left", "right"].map((side) => {
+      const provider = raceSelect(side, "provider").value;
+      const model = raceSelect(side, "model").value;
+      return { provider, ...(model ? { model } : {}) };
+    });
+    run.busy = byId("btn-race-start").disabled = true;
+    status.textContent = "Создаю отдельные копии…";
+    try {
+      const response = await bridge.request("POST", "/api/races", {
+        cwd: run.cwd, prompt, candidates, ...(run.taskDraft?.taskKey ? { task_key: run.taskDraft.taskKey } : {}),
+      });
+      raceDialog.close();
+      if (state.openToken === run.openToken) {
+        if (state.taskDraft === run.taskDraft) state.taskDraft = null;
+        if (state.attachments.length || el.inputText.value !== run.composerText) {
+          state.newSessionDraft = draft(state);
+        }
+        el.inputText.value = "";
+        autoGrowInput();
+        closeSecondary();
+        setSplitOpen(true);
+        const [left, right] = response.sessions;
+        await Promise.all([openSession(left.id), openSession(right.id, secondary)]);
+        for (const [session, chat] of [[left, state], [right, secondary]]) {
+          const error = response.launch_errors?.[session.id];
+          if (error && selectedId(chat) === session.id) showBanner("Гонка не запустилась: " + error, true, chat);
+        }
+      }
+      await Promise.all([loadSessions(), loadProjects()]);
+    } catch (err) {
+      status.textContent = "Не удалось запустить гонку: " + err.message;
+    } finally {
+      run.busy = byId("btn-race-start").disabled = false;
+    }
+  }
+
+  function sessionPath(id) {
+    return "/api/sessions/" + encodeURIComponent(id);
+  }
+
+  function confirmWorktreeRemoval(chat) {
+    const session = chat.activeSession;
+    if (!session?.worktree_path || removal?.busy) return;
+    removal = { id: session.id, force: false };
+    byId("worktree-remove-status").textContent = "Git удалит копию и ветку " + session.worktree_branch + ".";
+    byId("worktree-blockers").replaceChildren();
+    const button = byId("btn-worktree-confirm");
+    button.textContent = "Удалить копию";
+    button.disabled = false;
+    removeDialog.showModal();
+  }
+
+  async function removeWorktree() {
+    if (!removal || removal.busy) return;
+    const run = removal;
+    const button = byId("btn-worktree-confirm");
+    run.busy = button.disabled = true;
+    let active = false;
+    try {
+      const { session } = await bridge.request("POST", sessionPath(run.id) + "/worktree/remove", { force: run.force });
+      for (const row of [state.activeSession, secondary.activeSession, state.globalSessions?.get(run.id),
+        state.archiveRows.get(run.id), state.deletedRows.get(run.id)]) {
+        if (row?.id === run.id) Object.assign(row, session);
+      }
+      reviews.delete(run.id);
+      removeDialog.close();
+      updateControls();
+      await loadSessions();
+    } catch (err) {
+      const blockers = err.data?.blockers;
+      byId("worktree-remove-status").textContent = blockers ?
+        (blockers.active ? "Завершите ход, обработайте очередь и запросы разрешений, затем повторите удаление." :
+          "При принудительном удалении перечисленные изменения будут потеряны.") : err.message;
+      const list = byId("worktree-blockers");
+      list.replaceChildren();
+      if (blockers) {
+        for (const [key, label] of [["dirty_files", "Изменённые файлы"], ["untracked_files", "Файлы вне индекса"],
+          ["unmerged_commits", "Коммиты после общего основания"]]) {
+          if (!blockers[key]?.length) continue;
+          const heading = document.createElement("strong");
+          heading.textContent = label;
+          const entries = document.createElement("ul");
+          for (const value of blockers[key]) {
+            const entry = document.createElement("li");
+            entry.textContent = value;
+            entries.appendChild(entry);
+          }
+          list.appendChild(heading);
+          list.appendChild(entries);
+        }
+        active = blockers.active;
+        run.force = !active;
+        button.textContent = run.force ? "Удалить с изменениями" : "Удалить копию";
+      }
+    } finally {
+      run.busy = false;
+      button.disabled = active;
+    }
+  }
+
+  function updateReviewSend(review) {
+    byId("btn-diff-send").disabled = review.busy || review.stale || !review.writable ||
+      ![...review.notes.values()].some((note) => note.text.trim());
+    byId("btn-diff-refresh").disabled = review.busy;
+    for (const note of review.notes.values()) if (note.input) note.input.readOnly = review.busy;
+  }
+
+  function renderReviewNotes(review) {
+    const host = byId("diff-notes");
+    host.replaceChildren();
+    for (const note of [...review.previous, ...review.notes.values()]) {
+      const label = document.createElement("label");
+      label.className = "diff-note";
+      label.textContent = (note.previous ? "Черновик с прежней версии · " : "") + note.path + ":" + note.line +
+        (note.side === "old" ? " · до изменения" : "");
+      const text = document.createElement("textarea");
+      text.rows = 2;
+      text.maxLength = 8000;
+      text.placeholder = "Что исправить в этой строке";
+      text.value = note.text;
+      text.readOnly = Boolean(note.previous);
+      text.addEventListener("input", () => {
+        note.text = text.value;
+        review.key = "";
+        updateReviewSend(review);
+      });
+      const discard = document.createElement("button");
+      discard.type = "button";
+      discard.className = "btn small ghost";
+      discard.textContent = "Убрать замечание";
+      discard.addEventListener("click", () => {
+        if (review.busy) return;
+        if (note.previous) review.previous = review.previous.filter((item) => item !== note);
+        else review.notes.delete(note.context_hash);
+        review.key = "";
+        renderReviewNotes(review);
+      });
+      label.appendChild(text);
+      host.appendChild(label);
+      host.appendChild(discard);
+      note.input = text;
+    }
+    updateReviewSend(review);
+  }
+
+  function addReviewNote(review, file, row) {
+    if (review.busy || review.stale || !review.writable) return;
+    if (!review.notes.has(row.context_hash)) {
+      if (review.notes.size >= 50) {
+        byId("diff-status").textContent = "Отправьте до 50 замечаний за раз.";
+        return;
+      }
+      review.notes.set(row.context_hash, { diff_rev: review.snapshot.diff_rev, path: file.path,
+        side: row.side, line: row.line, context_hash: row.context_hash, text: "" });
+      renderReviewNotes(review);
+    }
+    review.notes.get(row.context_hash).input.focus();
+  }
+
+  function renderReview(review) {
+    const host = byId("diff-files");
+    const snapshot = review.snapshot;
+    host.replaceChildren();
+    snapshot.files.forEach((file, index) => {
+      const details = document.createElement("details");
+      const summary = document.createElement("summary");
+      summary.textContent = file.path + "  +" + file.additions + "  −" + file.deletions;
+      details.appendChild(summary);
+      details.open = index === 0;
+      const lines = document.createElement("div");
+      lines.className = "diff-lines";
+      details.appendChild(lines);
+      function renderLines() {
+        if (lines.children.length) return;
+        if (!file.hunks.length) {
+          const info = document.createElement("p");
+          info.textContent = "Изменение без текстовых строк.";
+          lines.appendChild(info);
+        }
+        for (const hunk of file.hunks) {
+          const boundary = document.createElement("div");
+          boundary.className = "diff-boundary";
+          boundary.textContent = "@@ -" + hunk.old_start + "," + hunk.old_count +
+            " +" + hunk.new_start + "," + hunk.new_count + " @@";
+          lines.appendChild(boundary);
+          for (const row of hunk.lines) {
+            const line = document.createElement(review.writable ? "button" : "div");
+            line.type = "button";
+            line.className = "diff-line " + (row.kind === "+" ? "diff-add" : row.kind === "-" ? "diff-remove" : "");
+            line.title = review.writable ? "Добавить замечание к строке " + row.line : "";
+            for (const text of [row.old_line ?? "", row.new_line ?? "", row.kind + " " + row.text]) {
+              const cell = document.createElement("span");
+              cell.textContent = text;
+              line.appendChild(cell);
+            }
+            if (review.writable) line.addEventListener("click", () => addReviewNote(review, file, row));
+            lines.appendChild(line);
+          }
+        }
+      }
+      if (details.open) renderLines();
+      details.addEventListener("toggle", () => { if (details.open) renderLines(); });
+      host.appendChild(details);
+    });
+    if (snapshot.untracked_files.length) {
+      const details = document.createElement("details");
+      const summary = document.createElement("summary");
+      summary.textContent = "Новые файлы (" + snapshot.untracked_files.length + (snapshot.untracked_truncated ? "+" : "") + ")";
+      details.appendChild(summary);
+      const list = document.createElement("ul");
+      for (const path of snapshot.untracked_files) {
+        const entry = document.createElement("li");
+        entry.textContent = path;
+        list.appendChild(entry);
+      }
+      details.appendChild(list);
+      host.appendChild(details);
+    }
+    renderReviewNotes(review);
+  }
+
+  async function refreshReview() {
+    const review = activeReview;
+    if (!review || review.busy) return;
+    const status = byId("diff-status");
+    review.busy = true;
+    status.textContent = "Читаю изменения…";
+    updateReviewSend(review);
+    try {
+      const snapshot = await bridge.request("GET", sessionPath(review.id) + "/diff");
+      if (review.snapshot && (review.stale || review.snapshot.diff_rev !== snapshot.diff_rev)) {
+        for (const note of review.notes.values()) if (note.text.trim()) review.previous.push({ ...note, previous: true });
+        review.notes.clear();
+        review.key = "";
+      }
+      review.snapshot = snapshot;
+      review.stale = false;
+      if (activeReview !== review) return;
+      const hasFiles = snapshot.files.length || snapshot.untracked_files.length;
+      status.textContent = review.previous.length ? "Перепроверьте изменения и привяжите черновики к актуальным строкам." :
+        hasFiles ? (review.writable ? "Выберите строку, чтобы оставить замечание." : "") : "Изменений нет.";
+      renderReview(review);
+    } catch (err) {
+      review.stale = true;
+      if (activeReview === review) status.textContent = err.message;
+    } finally {
+      review.busy = false;
+      if (activeReview === review) updateReviewSend(review);
+    }
+  }
+
+  function openReview(chat) {
+    const session = chat.activeSession;
+    if (!session || worktreeRemoved(session)) return;
+    let review = reviews.get(session.id);
+    if (!review) {
+      review = { id: session.id, notes: new Map(), previous: [], stale: true };
+      reviews.set(session.id, review);
+    }
+    review.writable = !session.deleted_at;
+    review.chat = chat;
+    activeReview = review;
+    byId("diff-title").textContent = "Изменения · " + (session.title || session.id);
+    byId("diff-files").replaceChildren();
+    byId("diff-notes").replaceChildren();
+    diffDialog.showModal();
+    return refreshReview();
+  }
+
+  async function sendReview() {
+    const review = activeReview;
+    if (!review || byId("btn-diff-send").disabled) return;
+    review.key ||= genUuid();
+    review.busy = true;
+    updateReviewSend(review);
+    const comments = [...review.notes.values()].filter((note) => note.text.trim())
+      .map(({ input, ...note }) => note);
+    try {
+      const response = await bridge.request("POST", sessionPath(review.id) + "/diff/comment",
+        { comments, idempotency_key: review.key });
+      review.notes.clear();
+      review.key = "";
+      if (activeReview === review) {
+        diffDialog.close();
+        if (selectedId(review.chat) === review.id) {
+          showBanner(response.queued ? "Замечания добавлены в очередь." : "Замечания отправлены в чат.", false, review.chat);
+        }
+      }
+    } catch (err) {
+      if (err.status === 409 && err.data?.stale) review.stale = true;
+      if (activeReview === review) byId("diff-status").textContent = review.stale
+        ? "Diff устарел. Обновите изменения и перепроверьте строки. Текст замечаний сохранён." : err.message;
+    } finally {
+      review.busy = false;
+      if (activeReview === review) updateReviewSend(review);
+    }
+  }
+
+  function wireWorktrees() {
+    raceButton.addEventListener("click", openRace);
+    for (const side of ["left", "right"]) raceSelect(side, "provider").addEventListener("change", () => fillRaceModels(side));
+    byId("race-form").addEventListener("submit", startRace);
+    byId("btn-diff").addEventListener("click", () => openReview(state));
+    byId("btn-secondary-diff").addEventListener("click", () => openReview(secondary));
+    byId("btn-diff-refresh").addEventListener("click", refreshReview);
+    byId("btn-diff-send").addEventListener("click", sendReview);
+    byId("btn-remove-worktree").addEventListener("click", () => confirmWorktreeRemoval(state));
+    byId("btn-secondary-remove-worktree").addEventListener("click", () => confirmWorktreeRemoval(secondary));
+    byId("btn-worktree-confirm").addEventListener("click", removeWorktree);
   }
 
   function scheduleSearch() {
@@ -2132,9 +2554,11 @@
       renderModelAndEffortOptions();
     }
     renderPermissionModes(modeForOtherChat());
+    worktreeChoice.checked = false;
     markSelectedRow();
     updateControls();
     el.inputText.focus();
+    return refreshDraftGit(true);
   }
 
   function closeRemovedChat(sessionId) {
@@ -2256,7 +2680,7 @@
     const token = chat.openToken;
     if (chat.openingId) return;
     let session = chat.activeSession;
-    if (session?.deleted_at) return;
+    if (session?.deleted_at || worktreeRemoved(session)) return;
     if (chat === secondary && !session) return;
     const busy = isSessionBusy(chat);
     const text = retry ? retry.text || "" : chat.view.inputText.value.trim();
@@ -2281,7 +2705,7 @@
           const decision = await bridge.request("POST", "/api/route", {
             text,
             attachments,
-            cwd: state.projectCwd || state.taskDraft?.cwd || state.workspaceCwd || ".",
+            cwd: draftCwd(),
             mode,
           });
           if (token !== chat.openToken) return;
@@ -2302,7 +2726,8 @@
           model,
           effort,
           mode,
-          cwd: state.projectCwd || state.workspaceCwd || ".",
+          cwd: draftCwd(),
+          ...(!worktreeChoice.disabled && worktreeChoice.checked ? { worktree: true } : {}),
           title: text.slice(0, 64),
           task_key: state.taskDraft?.taskKey || "",
           ...(state.taskDraft?.projectId && !state.projectCwd ? { project_id: state.taskDraft.projectId,
@@ -2472,6 +2897,7 @@
   function refreshChatControls(chat) {
     if (chat === state) return updateControls();
     const session = chat.activeSession;
+    renderWorktreeHeader(chat);
     const item = session || chat.previewHistory || state.secondaryPeer?.item;
     renderDeletedBar(chat);
     updateDismissButton(chat);
@@ -2493,7 +2919,7 @@
     byId("btn-secondary-stop").hidden = !busy;
     byId("btn-secondary-queue").hidden = !busy;
     chat.view.btnSend.hidden = busy;
-    chat.view.btnSend.disabled = !session || Boolean(session.deleted_at);
+    chat.view.btnSend.disabled = !session || Boolean(session.deleted_at) || worktreeRemoved(session);
     chat.view.inputText.disabled = chat.view.btnSend.disabled;
     if (chat.retryButton) chat.retryButton.hidden = !canRetry(chat) || chat.messages.at(-1)?.role !== "system";
     chat.view.welcome.textContent = chat.openingId ? "Загружаю чат…"
@@ -2637,6 +3063,7 @@
       const now = wideEnough();
       if (wide === now) return;
       wide = now;
+      renderDraftWorktree();
       closeSessionMenu();
       renderSessionList();
       if (!state.secondaryOpen) return;
@@ -2692,6 +3119,7 @@
   }
 
   function wireEvents() {
+    wireWorktrees();
     wireSplitView();
     const selectList = (mode) => {
       closeSessionMenu();
@@ -2870,6 +3298,7 @@
       state.filterByCwd = filterByCwd;
       paintScope();
       saveSidebarFilters();
+      refreshDraftGit();
       scheduleSearch();
       Promise.all([loadSessions(), loadHistory()]).catch(() => {});
     }
@@ -3040,7 +3469,7 @@
       if (boot !== state.bootstrapToken) return;
       setConnDot("ok", "Локальный шлюз доступен");
       showBanner("", false);
-      await Promise.all([loadModels(), loadQuotas(), loadSessions(), loadHistory(), loadProjects()]);
+      await Promise.all([loadModels(), loadQuotas(), loadSessions(), loadHistory(), loadProjects(), refreshDraftGit()]);
       if (boot !== state.bootstrapToken) return;
       let opening;
       if (token !== state.openToken || state.previewHistory || (token && !selectedId)) {

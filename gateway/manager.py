@@ -8,7 +8,7 @@ import secrets
 import threading
 import time
 
-from . import claude_client, codex_client, droid_client, qwen_client
+from . import claude_client, codex_client, droid_client, qwen_client, worktree
 from .acp_client import AcpClient
 from .catalog import ANTIGRAVITY_MODEL_LABELS, LABELS, SUPPORTED, permission_modes
 from .history import IMPORT_LIMIT, History, history_settings, is_antigravity_ide, native_provider
@@ -257,7 +257,8 @@ class Turn:
 
 
 class Manager:
-    def __init__(self, store, catalog, locks, *, peer_links_path=None, autosleep_sec=DEFAULT_AUTOSLEEP_SEC):
+    def __init__(self, store, catalog, locks, *, peer_links_path=None, autosleep_sec=DEFAULT_AUTOSLEEP_SEC,
+                 worktree_root=None):
         self.store, self.catalog, self.locks = store, catalog, locks
         self.history = History(store, peer_links_path=peer_links_path)
         self.turns = {}
@@ -271,6 +272,7 @@ class Manager:
         self.autosleep_stop = threading.Event()
         self.autosleep_worker = None
         self.autosleep_sec = autosleep_sec
+        self.worktree_root = worktree_root
         if autosleep_sec:
             self.autosleep_worker = threading.Thread(target=self.autosleep, name="gateway-autosleep", daemon=True)
             self.autosleep_worker.start()
@@ -329,11 +331,157 @@ class Manager:
             if provider not in (SUPPORTED | {"droid"}) or not NATIVE_ID.fullmatch(native_id):
                 raise ApiError(400, "Некорректный идентификатор исходного чата.")
         fields.update(parent_session_id=parent, parent_native_key=native, link_kind=kind, archived=archive_flag(data))
-        with self.store.transaction():
-            self.available()
-            if parent:
-                self.store.session(parent)
-            return self.store.create(identifier("s_"), fields)
+        choice = data.get("worktree", False)
+        if type(choice) is bool:
+            choice = {"enabled": choice}
+        if not isinstance(choice, dict) or type(choice.get("enabled")) is not bool:
+            raise ApiError(400, "Некорректное поле worktree.")
+        session_id = identifier("s_")
+        if choice["enabled"]:
+            repo, base = worktree.repository(fields["cwd"])
+            fields.update(self.create_worktree(repo, base, session_id, field(choice, "branch")))
+        try:
+            with self.store.transaction():
+                self.available()
+                if parent:
+                    self.store.session(parent)
+                return self.store.create(session_id, fields)
+        except Exception:
+            if choice["enabled"]:
+                worktree.remove(fields, force=True)
+            raise
+
+    def create_worktree(self, repo, base, session_id, branch=""):
+        return worktree.create(repo, base, session_id, self.worktree_root, branch, self.store.redactor)
+
+    def race(self, data):
+        prompt = field(data, "prompt", limit=1024 * 1024)
+        candidates = data.get("candidates")
+        if not prompt.strip() or not isinstance(candidates, list) or not 2 <= len(candidates) <= 3 or any(
+                not isinstance(candidate, dict) for candidate in candidates):
+            raise ApiError(400, "Для гонки нужны промпт и 2–3 кандидата.")
+        cwd = workspace(field(data, "cwd", limit=4096))
+        if not data.get("cwd") or not Path(cwd).is_dir():
+            raise ApiError(400, "Папка проекта не существует.")
+        repo, base = worktree.repository(cwd)
+        group = identifier("r_")
+        title = field(data, "title", prompt.strip()[:64])
+        fields = [self.session_fields({**candidate, "cwd": cwd, "title": title,
+                                       "task_key": data.get("task_key", "")}) for candidate in candidates]
+        providers = [item["provider"] for item in fields]
+        if providers.count(KIMI_PROVIDER) > 1:
+            raise ApiError(409, "Kimi может выполнять только один ход одновременно.")
+        if KIMI_PROVIDER in providers and self.catalog.busy_reason(KIMI_PROVIDER):
+            raise ApiError(409, "Kimi занят активным ходом.")
+        if any(not self.catalog.command(provider) for provider in providers):
+            raise ApiError(503, "CLI одного из кандидатов недоступен.")
+        prepared = []
+        try:
+            for item in fields:
+                session_id = identifier("s_")
+                item.update(self.create_worktree(repo, base, session_id), race_group_id=group)
+                prepared.append((session_id, item))
+            with self.store.transaction():
+                self.available()
+                sessions = [self.store.create(session_id, item) for session_id, item in prepared]
+        except Exception:
+            residue = []
+            for _, item in reversed(prepared):
+                try:
+                    worktree.remove(item, force=True)
+                except ApiError:
+                    residue.append(item["worktree_path"])
+            if residue:
+                raise ApiError(409, "Не удалось откатить создание отдельных копий.", worktrees=residue) from None
+            raise
+        launch_errors = {}
+        for session in sessions:
+            session_id = session["id"]
+            try:
+                self.submit(session_id, {"text": prompt, "idempotency_key": group})
+            except ApiError as exc:
+                launch_errors[session_id] = str(exc)
+            except Exception as exc:
+                LOG.error("Сбой запуска кандидата гонки (%s).", type(exc).__name__)
+                launch_errors[session_id] = "Внутренняя ошибка запуска. Промпт можно отправить в этот чат вручную."
+        with self.store.changed:
+            sessions = [self.store.session(session_id) for session_id, _ in prepared]
+        return dict(race_group_id=group, base_sha=base, sessions=sessions, launch_errors=launch_errors)
+
+    def has_work(self, session):
+        session_id = session["id"]
+        return (session["status"] in ACTIVE or session_id in self.turns or session_id in self.immediate
+                or self.store.queue_row(session_id) or self.store.db.execute(
+                    "SELECT 1 FROM pending_permissions WHERE session_id=? AND decision IS NULL LIMIT 1",
+                    (session_id,)).fetchone())
+
+    def remove_worktree(self, session_id, data):
+        force = data.get("force", False)
+        if type(force) is not bool:
+            raise ApiError(400, "Некорректное поле force.")
+        with self.store.changed:
+            self.available(session_id)
+            session = self.store.session(session_id)
+            if not session["worktree_path"]:
+                return session
+            # A handoff can have a second chat using the same working directory.
+            peers = self.store.db.execute("SELECT id,status FROM sessions WHERE cwd=? COLLATE NOCASE",
+                                          (session["cwd"],)).fetchall()
+            active = any(self.has_work(peer) for peer in peers)
+            if active or not force:
+                blocked = worktree.blockers(session, active)
+                if any(blocked.values()):
+                    raise ApiError(409, "Отдельную копию пока нельзя удалить.", blockers=blocked)
+            for peer in peers:
+                self.close_acp(peer["id"])
+            worktree.remove(session, force=force)
+            with self.store.transaction():
+                return self.store.clear_worktree(session_id)
+
+    def session_diff(self, session_id):
+        with self.store.changed:
+            session = self.store.session(session_id)
+            self.check_worktree(session)
+            return worktree.diff(session, self.store.redactor)
+
+    def comment_diff(self, session_id, data):
+        comments = data.get("comments")
+        if not isinstance(comments, list) or not 1 <= len(comments) <= 50 or any(
+                not isinstance(comment, dict) for comment in comments):
+            raise ApiError(400, "Требуется от 1 до 50 замечаний.")
+        key = field(data, "idempotency_key", limit=512) or identifier("diff_")
+        with self.store.changed:
+            self.available(session_id)
+            self.writable_chat(session_id)
+            if self.store.duplicate(session_id, key) or self.store.queue_row(session_id, key_hash=self.store.key(key)):
+                return self.submit(session_id, {"text": "Замечания к изменениям", "idempotency_key": key})
+            snapshot = self.session_diff(session_id)
+            anchors = {(file["path"], row["side"], row["line"], row["context_hash"])
+                       for file in snapshot["files"] for hunk in file["hunks"] for row in hunk["lines"]}
+            notes = []
+            for comment in comments:
+                path = field(comment, "path", limit=4096)
+                side = field(comment, "side")
+                line = comment.get("line")
+                body = field(comment, "text", limit=8000).strip()
+                if side not in ("old", "new") or type(line) is not int or line < 1 or not body:
+                    raise ApiError(400, "Некорректное замечание к строке.")
+                anchor = path, side, line, field(comment, "context_hash", limit=64)
+                if field(comment, "diff_rev", limit=64) != snapshot["diff_rev"] or anchor not in anchors:
+                    raise ApiError(409, "Изменения обновились. Перепроверьте строки замечаний.",
+                                   current_diff_rev=snapshot["diff_rev"], stale=True)
+                version = "старая строка" if side == "old" else "новая строка"
+                notes.append(f"{len(notes) + 1}. {encode(f'{path}:{line}')} ({version})\n"
+                             + "\n".join("   " + row for row in body.splitlines()))
+            return self.submit(session_id, {"text": "Доработай изменения по замечаниям:\n\n" + "\n\n".join(notes),
+                                            "idempotency_key": key, "delivery": "queue"})
+
+    @staticmethod
+    def check_worktree(session):
+        if session["worktree_base_sha"] and not session["worktree_path"]:
+            raise ApiError(409, "Отдельная копия удалена. История чата доступна для просмотра.")
+        if session["worktree_path"] and not Path(session["worktree_path"]).is_dir():
+            raise ApiError(409, "Каталог отдельной копии недоступен.")
 
     def projects(self):
         with self.store.changed:
@@ -531,6 +679,7 @@ class Manager:
         with self.store.changed:
             self.available(session_id)
             session = self.writable_chat(session_id)
+            self.check_worktree(session)
             delivery = field(data, "delivery", "default")
             if delivery not in ("default", "queue", "immediate"):
                 raise ApiError(400, "Некорректное поле delivery.")
@@ -566,6 +715,7 @@ class Manager:
         with self.store.changed:
             self.available(session_id)
             session = self.writable_chat(session_id)
+            self.check_worktree(session)
             if not hashed:
                 duplicate = self.store.duplicate(session_id, key)
                 if duplicate:
@@ -1006,10 +1156,7 @@ class Manager:
         with self.store.changed:
             self.available(session_id)
             session = self.writable_chat(session_id)
-            if (session["status"] in ACTIVE or session_id in self.turns or session_id in self.immediate
-                    or self.store.queue_row(session_id) or self.store.db.execute(
-                        "SELECT 1 FROM pending_permissions WHERE session_id=? AND decision IS NULL LIMIT 1",
-                        (session_id,)).fetchone()):
+            if self.has_work(session):
                 raise ApiError(409, "Есть активный ход, сообщения в очереди или запрос разрешения.")
             if session["sleeping"] or (cutoff is not None and (session_id not in self.acp
                     or session["status"] != "idle" or session["updated_at"] > cutoff)):
@@ -1090,6 +1237,8 @@ class Manager:
         with self.store.changed:
             self.available(session_id)
             session = self.store.session(session_id)
+            if permanently and session["worktree_path"]:
+                raise ApiError(409, "Сначала удалите отдельную копию в шапке чата.")
             self.deleting.add(session_id)
             turn = self.turns.get(session_id)
             if turn:

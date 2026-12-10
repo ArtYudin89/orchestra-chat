@@ -17,7 +17,7 @@ import unittest
 from unittest.mock import Mock, patch
 from urllib.parse import urlencode
 
-from gateway import standalone
+from gateway import standalone, worktree
 
 from gateway.acp_client import AcpClient, PERMISSION_TIMEOUT_ENV, permission_timeout, read_only_mcp
 from gateway.catalog import Catalog, load_peer
@@ -26,7 +26,7 @@ from gateway.locks import ProviderBusy, ProviderLocks, clean_droid_settings, kim
 from gateway.peer_tree import Candidate, PeerTree, infer_peer_parent
 from gateway.redact import Redactor
 from gateway.server import GatewayServer, Tickets, read_or_create_token
-from gateway.store import Store
+from gateway.store import ApiError, Store
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -1024,6 +1024,7 @@ class GatewayTests(unittest.TestCase):
         (self.root / "agy-permissions.json").write_text(json.dumps(AGY_PERMISSION_FIXTURES), encoding="utf-8")
         self.env = {**os.environ, "BRAIN_MCP_TOKEN": ENV_SECRET,
                     "ORCH_PEER_LINKS_PATH": str(self.peer_links),
+                    "ORCH_WORKTREE_ROOT": str(self.root / "wt"),
                     "CODEX_THREAD_ID": "fake-parent-marker", "FACTORY_SESSION_ID": "fake-parent-marker",
                     "PULT_TOKEN": "fake-foreign-pult-key"}
         self.data_dir = self.root / "state"
@@ -1047,6 +1048,181 @@ class GatewayTests(unittest.TestCase):
             return item
         return standalone.UsageCollector(adapters={provider: lambda p=provider: get(p)
                                                   for provider in QUOTA_PROVIDERS})
+
+    def git(self, *args, cwd=None):
+        return subprocess.run(["git", "-C", str(cwd or self.work), *args], check=True,
+                              capture_output=True, encoding="utf-8").stdout.strip()
+
+    def git_workspace(self):
+        self.git("init", "-q")
+        self.git("config", "user.email", "fixture@example.invalid")
+        self.git("config", "user.name", "Fixture")
+        (self.work / "readme.txt").write_text("before\nkeep\n", encoding="utf-8")
+        (self.work / ".gitignore").write_text(".env\n.local/\n", encoding="utf-8")
+        self.git("add", ".")
+        self.git("commit", "-qm", "Initial")
+        return self.git("rev-parse", "HEAD")
+
+    def test_worktree_git_required_and_windows_default_is_ascii(self):
+        payload = {"cwd": str(self.work), "provider": "codex", "worktree": True}
+        code, response, _ = self.api("POST", "/api/sessions", payload)
+        self.assertEqual((code, response["error"]), (400, worktree.NOT_GIT))
+        self.assertFalse(self.api("GET", "/api/projects/git?" + urlencode({"cwd": str(self.work)}))[1]["is_git"])
+        self.assertEqual(self.api("POST", "/api/races", {**payload, "prompt": "Review",
+                         "candidates": [{"provider": "codex"}, {"provider": "claude"}]})[0], 400)
+        if os.name == "nt":
+            repo = Path(self.work.anchor) / "Кириллица" / "репозиторий"
+            with patch.dict(os.environ, LOCALAPPDATA=str(repo)):
+                default = worktree.worktree_root(repo)
+            self.assertTrue(str(default).isascii())
+            self.assertEqual(default, Path(repo.anchor) / "orch-wt")
+
+    def test_worktree_create_project_scope_opt_in_and_safe_removal(self):
+        base = self.git_workspace()
+        (self.work / ".env").write_text("fixture only", encoding="utf-8")
+        sub = self.work / "sub"
+        sub.mkdir()
+        route = self.create(cwd=str(sub), worktree=True)
+        session = self.detail(route)["session"]
+        checkout = Path(session["worktree_path"])
+        self.assertEqual(Path(session["cwd"]), checkout)
+        self.assertEqual(Path(session["worktree_repo_root"]), self.work)
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=checkout), base)
+        self.assertFalse((checkout / ".env").exists())
+        self.assertEqual([row["id"] for row in self.api("GET", "/api/sessions?" + urlencode(
+            {"cwd": str(self.work)}))[1]["sessions"]], [session["id"]])
+        self.assertEqual(self.api("POST", route + "/worktree/remove")[0], 200)
+        self.assertFalse(checkout.exists())
+
+        config = self.work / ".orchestra-worktree.json"
+        config.write_text('{"copy":["../outside"]}', encoding="utf-8")
+        request = {"cwd": str(self.work), "provider": "codex", "worktree": {"enabled": True, "branch": "trial"}}
+        self.assertEqual(self.api("POST", "/api/sessions", request)[0], 400)
+        self.assertNotIn("trial", self.git("branch", "--list"))
+        config.write_text('{"copy":[".env"]}', encoding="utf-8")
+        route = self.create(worktree=request["worktree"])
+        session = self.detail(route)["session"]
+        self.assertEqual(session["worktree_branch"], "trial")
+        checkout = Path(session["worktree_path"])
+        self.assertEqual((checkout / ".env").read_text(encoding="utf-8"), "fixture only")
+        (checkout / "readme.txt").write_text("committed\n", encoding="utf-8")
+        self.git("commit", "-qam", "Candidate", cwd=checkout)
+        unmerged = self.git("rev-parse", "HEAD", cwd=checkout)
+        (checkout / "readme.txt").write_text("dirty\n", encoding="utf-8")
+        (checkout / "new.txt").touch()
+        self.assertEqual(self.api("POST", route + "/trash")[0], 200)
+        self.assertTrue(checkout.exists())
+        self.assertEqual(self.api("DELETE", route)[0], 409)
+        code, response, _ = self.api("POST", route + "/worktree/remove")
+        self.assertEqual(code, 409, response)
+        self.assertEqual(response["blockers"], {"active": False, "dirty_files": ["readme.txt"],
+                         "untracked_files": ["new.txt", ".env"], "unmerged_commits": [unmerged]})
+        code, response, _ = self.api("POST", route + "/worktree/remove", {"force": True})
+        self.assertEqual(code, 200, response)
+        self.assertEqual(response["session"]["worktree_path"], "")
+        self.assertFalse(checkout.exists())
+        self.assertNotIn("trial", self.git("branch", "--list"))
+        self.assertEqual(self.api("POST", route + "/restore")[0], 200)
+        self.assertEqual(self.send(route, "Do not fall back to the shared folder")[0], 409)
+
+    def test_worktree_force_cannot_remove_an_active_checkout(self):
+        self.git_workspace()
+        route = self.create(worktree=True)
+        started = threading.Event()
+
+        def fake(command, env, session, turn, prompt):
+            started.set()
+            turn.cancelled.wait(5)
+
+        with patch.dict("gateway.manager.PRINT_CLIENTS", {"codex": fake}):
+            self.assertEqual(self.send(route, "hold")[0], 202)
+            self.assertTrue(started.wait(3))
+            code, response, _ = self.api("POST", route + "/worktree/remove", {"force": True})
+            self.assertEqual(code, 409, response)
+            self.assertTrue(response["blockers"]["active"])
+            self.assertEqual(self.api("POST", route + "/interrupt")[0], 200)
+            self.status(route, "stopped")
+        self.assertEqual(self.api("POST", route + "/worktree/remove", {"force": True})[0], 200)
+
+    def test_race_launches_isolated_candidates_from_one_sha_and_rolls_back(self):
+        base = self.git_workspace()
+        payload = {"cwd": str(self.work), "prompt": "Compare results", "task_key": "INF-118",
+                   "candidates": [{"provider": "codex"}, {"provider": "claude"}, {"provider": "qwen"}]}
+        seen = []
+
+        def fake(command, env, session, turn, prompt):
+            seen.append((session["id"], prompt))
+
+        with patch.dict("gateway.manager.PRINT_CLIENTS", dict.fromkeys(("codex", "claude", "qwen"), fake)):
+            code, result, _ = self.api("POST", "/api/races", payload)
+            self.assertEqual(code, 201, result)
+            self.assertEqual(result["base_sha"], base)
+            self.assertEqual(len({item["worktree_branch"] for item in result["sessions"]}), 3)
+            for session in result["sessions"]:
+                self.assertEqual(session["race_group_id"], result["race_group_id"])
+                self.assertEqual(session["worktree_base_sha"], base)
+                self.assertEqual(self.git("rev-parse", "HEAD", cwd=session["cwd"]), base)
+                self.assertEqual(session["task_key"], "INF-118")
+                route = "/api/sessions/" + session["id"]
+                self.status(route, "idle")
+                self.assertEqual(self.api("POST", route + "/worktree/remove")[0], 200)
+            self.assertCountEqual(seen, [(s["id"], payload["prompt"]) for s in result["sessions"]])
+        manager = self.server.app.manager
+        git_before = self.git("worktree", "list", "--porcelain"), self.git("branch", "--list")
+        create = manager.create_worktree
+        outcomes = iter([True, False])
+
+        def fail_second(*args):
+            if next(outcomes):
+                return create(*args)
+            raise ApiError(409, "fixture")
+
+        with patch.object(manager, "create_worktree", side_effect=fail_second):
+            self.assertEqual(self.api("POST", "/api/races", payload)[0], 409)
+        self.assertEqual((self.git("worktree", "list", "--porcelain"), self.git("branch", "--list")), git_before)
+        self.assertEqual(len(self.api("GET", "/api/sessions")[1]["sessions"]), 3)
+
+    def test_diff_masks_paths_and_text_and_checks_comment_revision(self):
+        base = self.git_workspace()
+        route = self.create(worktree=True)
+        checkout = Path(self.detail(route)["session"]["cwd"])
+        (checkout / "readme.txt").write_text(f"{REGEX_SECRET}\nkeep\n", encoding="utf-8")
+        self.git("commit", "-qam", "Candidate", cwd=checkout)
+        (checkout / "readme.txt").write_text(f"{REGEX_SECRET}\nkeep\nwork in progress\n", encoding="utf-8")
+        new = checkout / (FILE_SECRET + ".txt")
+        new.write_text("one", encoding="utf-8")
+        code, response, _ = self.api("GET", route + "/diff")
+        self.assertEqual(code, 200, response)
+        self.assertEqual(response["base_sha"], base)
+        self.assertEqual(response["untracked_files"], ["[REDACTED].txt"])
+        self.assertNotIn(REGEX_SECRET, json.dumps(response))
+        diff_file, = response["files"]
+        self.assertEqual((diff_file["path"], diff_file["additions"], diff_file["deletions"]), ("readme.txt", 2, 1))
+        lines = diff_file["hunks"][0]["lines"]
+        self.assertEqual((lines[0]["old_line"], lines[0]["new_line"], lines[0]["side"]), (1, None, "old"))
+        line = lines[-1]
+        self.assertEqual((line["old_line"], line["new_line"], line["side"]), (None, 3, "new"))
+        comment = {"path": "readme.txt", "diff_rev": response["diff_rev"], "side": line["side"], "line": line["line"],
+                   "context_hash": line["context_hash"], "text": "Use a clearer message."}
+        body = {"comments": [comment], "idempotency_key": "diff-fixture"}
+        new.write_text("two", encoding="utf-8")
+        code, stale, _ = self.api("POST", route + "/diff/comment", body)
+        self.assertEqual(code, 409, stale)
+        self.assertTrue(stale["stale"])
+        self.assertNotEqual(stale["current_diff_rev"], comment["diff_rev"])
+        self.assertEqual(self.detail(route)["messages"], [])
+        comment["diff_rev"] = stale["current_diff_rev"]
+        self.assertEqual(self.api("POST", route + "/diff/comment", {"comments": [{**comment, "context_hash": "wrong"}]})[0], 409)
+        self.assertEqual(self.api("POST", route + "/diff/comment", body)[0], 202)
+        self.assertTrue(self.api("POST", route + "/diff/comment", body)[1]["duplicate"])
+        result = self.status(route, "idle")
+        self.assertIn('"readme.txt:3" (новая строка)\n   Use a clearer message.', result["messages"][0]["text"])
+        self.assertEqual(self.api("POST", route + "/worktree/remove", {"force": True})[0], 200)
+        plain_route = self.create()
+        (self.work / "readme.txt").write_text("ordinary edit\nkeep\n", encoding="utf-8")
+        code, diff, _ = self.api("GET", plain_route + "/diff")
+        self.assertEqual(code, 200, diff)
+        self.assertEqual(diff["files"][0]["path"], "readme.txt")
 
     def start_server(self):
         with patch("gateway.server.clean_droid_settings"):

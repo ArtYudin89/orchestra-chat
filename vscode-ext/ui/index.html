@@ -28,6 +28,11 @@
           <button type="button" class="icon-btn" id="btn-open-tab" title="Открыть чат во вкладке редактора">↗</button>
         </div>
       </div>
+      <div class="draft-worktree" id="draft-worktree" hidden>
+        <label><input id="new-worktree" type="checkbox" disabled> Отдельная копия (worktree)</label>
+        <button type="button" class="btn small" id="btn-race" disabled>Гонка (2 модели)</button>
+        <span class="muted" id="worktree-hint" role="status"></span>
+      </div>
       <div class="handoff-bar" id="handoff-bar" hidden>
         <span>Передать в:</span>
         <select id="sel-handoff-provider" aria-label="Целевой провайдер"></select>
@@ -108,6 +113,9 @@
           <span class="meta-status" id="meta-status">готов</span>
           <span class="pill context-badge" id="meta-context" hidden></span>
           <button type="button" class="btn small ghost context-hint" id="btn-context-hint" hidden></button>
+          <span class="pill worktree-branch" id="worktree-branch" hidden></span>
+          <button type="button" class="btn small ghost" id="btn-diff" hidden>Изменения</button>
+          <button type="button" class="btn small ghost" id="btn-remove-worktree" hidden>Удалить копию</button>
         </div>
 
         <div class="timeline-wrap">
@@ -152,6 +160,9 @@
           <span class="prov-tag" id="secondary-provider"></span>
           <span id="secondary-status"></span>
           <span class="pill context-badge" id="secondary-context" hidden></span>
+          <span class="pill worktree-branch" id="secondary-worktree-branch" hidden></span>
+          <button type="button" class="btn small ghost" id="btn-secondary-diff" hidden>Изменения</button>
+          <button type="button" class="btn small ghost" id="btn-secondary-remove-worktree" hidden>Удалить копию</button>
           <button type="button" class="btn small ghost" id="btn-secondary-promote">В основную ⇄</button>
           <button type="button" class="icon-btn" id="btn-secondary-close" aria-label="Закрыть вторую колонку" title="Закрыть вторую колонку">×</button>
         </header>
@@ -182,6 +193,49 @@
     </div>
   </div>
 
+  <dialog class="stage-dialog" id="race-dialog" aria-labelledby="race-title">
+    <header><strong id="race-title">Гонка в двух копиях</strong>
+      <form method="dialog"><button class="btn small">Закрыть</button></form>
+    </header>
+    <form class="stage-form" id="race-form">
+      <div class="race-candidates">
+        <fieldset><legend>Левая колонка</legend>
+          <label>Провайдер <select id="sel-race-left-provider"></select></label>
+          <label>Модель <select id="sel-race-left-model"></select></label>
+        </fieldset>
+        <fieldset><legend>Правая колонка</legend>
+          <label>Провайдер <select id="sel-race-right-provider"></select></label>
+          <label>Модель <select id="sel-race-right-model"></select></label>
+        </fieldset>
+      </div>
+      <label>Задача для обеих моделей <textarea id="race-prompt" rows="4" required></textarea></label>
+      <p class="muted" id="race-status" role="status"></p>
+      <footer><button type="submit" class="btn small primary" id="btn-race-start">Запустить гонку</button></footer>
+    </form>
+  </dialog>
+  <dialog class="stage-dialog diff-dialog" id="diff-dialog" aria-labelledby="diff-title">
+    <header><strong id="diff-title">Изменения</strong>
+      <form method="dialog"><button class="btn small">Закрыть</button></form>
+    </header>
+    <p id="diff-status" role="status"></p>
+    <div class="diff-scroll">
+      <div id="diff-files"></div>
+      <div id="diff-notes" class="diff-notes"></div>
+    </div>
+    <footer>
+      <button type="button" class="btn small" id="btn-diff-refresh">Обновить</button>
+      <button type="button" class="btn small primary" id="btn-diff-send" disabled>Отправить замечания в чат</button>
+    </footer>
+  </dialog>
+  <dialog class="stage-dialog" id="worktree-remove-dialog" aria-labelledby="worktree-remove-title">
+    <header><strong id="worktree-remove-title">Удаление отдельной копии</strong></header>
+    <p id="worktree-remove-status" role="status"></p>
+    <div id="worktree-blockers" class="worktree-blockers"></div>
+    <footer>
+      <form method="dialog"><button class="btn small" autofocus>Отмена</button></form>
+      <button type="button" class="btn small danger" id="btn-worktree-confirm">Удалить копию</button>
+    </footer>
+  </dialog>
   <dialog class="file-comparison" id="file-comparison" aria-labelledby="comparison-title">
     <header><strong id="comparison-title"></strong>
       <form method="dialog"><button class="icon-btn" aria-label="Закрыть сравнение">×</button></form>

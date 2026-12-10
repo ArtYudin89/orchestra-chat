@@ -15,6 +15,7 @@ import time
 from urllib.parse import parse_qs, urlsplit
 
 from . import VERSION
+from . import worktree
 from .catalog import Catalog, Quotas
 from .history import HISTORY_LIMIT
 from .locks import ProviderBusy, ProviderLocks, clean_droid_settings
@@ -34,6 +35,7 @@ KEEPALIVE = 15
 GLOBAL_STREAM = "/api/events"
 MAX_BODY = 2 * 1024 * 1024
 SESSION_PATH = re.compile(r"/api/sessions/(s_[a-f0-9]{32})(?:/([a-z-]+)(?:/(q_(?:reroute_t_)?[a-f0-9]{16,32})(/send-now)?)?)?\Z")
+REVIEW_PATH = re.compile(r"/api/sessions/(s_[a-f0-9]{32})/(diff|diff/comment|worktree/remove)\Z")
 HISTORY_PATH = re.compile(r"/api/history/([^/]+)/([^/]+)(/open)?\Z")
 WEBVIEW = re.compile(r"vscode-webview://[a-zA-Z0-9][a-zA-Z0-9._-]*\Z")
 LOG = logging.getLogger("gateway")
@@ -133,7 +135,8 @@ class Gateway:
             links_path = environment.get("ORCH_PEER_LINKS_PATH")
             if not links_path and home:
                 links_path = Path(home) / ".claude/state/peer-links.jsonl"
-            self.manager = Manager(self.store, self.catalog, locks, peer_links_path=links_path, autosleep_sec=autosleep_sec)
+            self.manager = Manager(self.store, self.catalog, locks, peer_links_path=links_path, autosleep_sec=autosleep_sec,
+                                   worktree_root=environment.get("ORCH_WORKTREE_ROOT"))
             self.quotas = Quotas(local, quota_factory)
             self.tickets = Tickets()
             clean_droid_settings()
@@ -354,7 +357,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.json(*self.dispatch(query, match))
         except ApiError as exc:
-            self.json(exc.status, {"error": str(exc)})
+            self.json(exc.status, {"error": str(exc), **exc.details})
         except (ConnectionError, TimeoutError):
             return
         except (ValueError, UnicodeError):
@@ -406,6 +409,26 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/projects" and method == "GET":
             projects, indexing = manager.projects()
             return 200, {"projects": projects}, indexing
+        if path == "/api/projects/git" and method == "GET":
+            cwd = workspace(field({"cwd": query.get("cwd", ["."])[0]}, "cwd", limit=4096))
+            try:
+                root, _ = worktree.repository(cwd)
+            except ApiError as exc:
+                if exc.status != 400:
+                    raise
+                return 200, {"is_git": False, "reason": str(exc)}
+            return 200, {"is_git": True, "repo_root": str(root)}
+        if path == "/api/races" and method == "POST":
+            return 201, manager.race(self.body())
+        review = REVIEW_PATH.fullmatch(path)
+        if review:
+            session_id, action = review.groups()
+            if action == "diff" and method == "GET":
+                return 200, manager.session_diff(session_id)
+            if action == "diff/comment" and method == "POST":
+                return manager.comment_diff(session_id, self.body())
+            if action == "worktree/remove" and method == "POST":
+                return 200, {"session": manager.remove_worktree(session_id, self.body())}
         if path == "/api/search" and method == "GET":
             text = field({"q": query.get("q", [""])[0]}, "q").strip()
             offset = integer(query.get("offset", ["0"])[0], 2**31 - 1)

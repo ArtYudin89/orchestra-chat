@@ -98,6 +98,8 @@ function mountChat(fakeBridge, runtime = {}) {
     setAttribute(key, value) { this.attrs[key] = value; }
     removeAttribute(key) { delete this.attrs[key]; delete this[key]; }
     select() {}
+    showModal() { this.open = true; }
+    close() { this.open = false; }
     getBoundingClientRect() { return { right: 80, bottom: 40, width: 180, height: 120 }; }
     focus() {}
   }
@@ -1162,6 +1164,153 @@ function splitFixture(options = {}) {
   f.split = (id) => f.action(f.row(id), "Открыть во второй колонке");
   return f;
 }
+
+const raceModels = [
+  { provider: "codex", label: "Codex", supported: true, available: true, default_model: "codex-fixture",
+    models: [{ id: "codex-fixture", efforts: ["high"] }] },
+  { provider: "claude", label: "Claude", supported: true, available: true, default_model: "claude-fixture",
+    models: [{ id: "claude-fixture", efforts: [] }, { id: "claude-second", efforts: [] }] },
+];
+
+test("New chat sends worktree only when enabled for the selected Git folder", async () => {
+  const cwd = "C:/repo", plain = "C:/plain";
+  const f = chatFixture({ workspaceCwd: cwd, models: raceModels, runtime: { window: { innerWidth: 1440 } },
+    request: (method, route) => {
+      if (route.startsWith("/api/projects/git?")) return { is_git: new URLSearchParams(route.split("?")[1]).get("cwd") === cwd };
+      if (route === "/api/projects") return { projects: [{ name: "Plain", cwd: plain }] };
+      if (method === "POST" && route === "/api/sessions") return { session: { id: "s_created", provider: "codex", cwd } };
+      return undefined;
+    } });
+  await tick();
+  const choice = f.get("new-worktree");
+  assert.equal(choice.disabled, false);
+  assert.equal(f.get("btn-race").disabled, false);
+  choice.checked = true;
+  f.get("input-text").value = "Isolate the edit";
+  await f.click("btn-send");
+  assert.equal(f.calls.find((call) => call.method === "POST" && call.route === "/api/sessions").body.worktree, true);
+  const projects = f.get("project-filter");
+  projects.value = plain;
+  projects.handlers.get("change")();
+  await f.click("btn-new-chat");
+  await tick();
+  assert.equal(choice.checked, false);
+  assert.equal(choice.disabled, true);
+  assert.equal(f.get("btn-race").disabled, true);
+  assert.equal(f.get("worktree-hint").textContent, "Папка без git: файлы общие");
+});
+
+test("Race posts both selected candidates and opens their worktrees in two columns", async () => {
+  const cwd = "C:/repo";
+  const sides = raceModels.map((item, index) => ({ id: "s_race_" + index, title: item.label,
+    provider: item.provider, status: "working", cwd: "C:/orch-wt/" + index, project_cwd: cwd,
+    worktree_path: "C:/orch-wt/" + index, worktree_branch: "orch/candidate" + index, worktree_base_sha: "base" }));
+  const f = chatFixture({ workspaceCwd: cwd, models: raceModels, runtime: { window: { innerWidth: 1440 } },
+    request: (_method, route) => {
+      if (route.startsWith("/api/projects/git?")) return { is_git: true };
+      if (route === "/api/races") {
+        for (const session of sides) f.stored.set(session.id, session);
+        return { sessions: sides, race_group_id: "r_fixture", base_sha: "base" };
+      }
+      return undefined;
+    } });
+  await tick();
+  f.click("btn-race");
+  assert.equal(f.get("race-dialog").open, true);
+  f.get("sel-race-right-model").value = "claude-second";
+  f.get("race-prompt").value = "Compare fixes";
+  await f.get("race-form").handlers.get("submit")(clickEvent());
+  const posted = f.calls.find((call) => call.route === "/api/races").body;
+  assert.equal(posted.cwd, cwd);
+  assert.equal(posted.prompt, "Compare fixes");
+  assert.deepEqual(JSON.parse(JSON.stringify(posted.candidates)), [
+    { provider: "codex", model: "codex-fixture" }, { provider: "claude", model: "claude-second" },
+  ]);
+  assert.equal(f.get("btn-split-view").attrs["aria-pressed"], "true");
+  assert.equal(f.get("secondary-pane").hidden, false);
+  assert.deepEqual(f.streams.filter((stream) => !stream.closed).map((stream) => stream.id).sort(), sides.map((s) => s.id));
+  assert.equal(f.get("worktree-branch").textContent, "orch/candidate0");
+  assert.equal(f.get("secondary-worktree-branch").textContent, "orch/candidate1");
+  assert.equal(f.get("race-dialog").open, false);
+});
+
+test("Changes renders literal diff text and preserves a stale comment for explicit reattachment", async () => {
+  const session = { id: "s_review", title: "Review", cwd: "C:/repo" };
+  const unsafe = '<img src=x onerror="throw Error()">';
+  let rev = "v1";
+  const f = chatFixture({ sessions: [session], request: (_method, route) => {
+    if (route.endsWith("/diff")) return { diff_rev: rev, untracked_files: ["new.txt"], files: [
+      { path: "fix.txt", additions: 1, deletions: 0, hunks: [
+        { old_start: 0, old_count: 0, new_start: 1, new_count: 1, lines: [
+          { old_line: null, new_line: 1, line: 1, side: "new", kind: "+", text: unsafe, context_hash: rev + "-anchor" },
+        ] },
+      ] },
+    ] };
+    if (route.endsWith("/diff/comment")) {
+      if (rev === "v1") {
+        rev = "v2";
+        throw Object.assign(new Error("Stale"), { status: 409, data: { stale: true, current_diff_rev: rev } });
+      }
+      return { ok: true };
+    }
+    return undefined;
+  } });
+  await tick();
+  await f.click("btn-diff");
+  const firstLine = f.get("diff-files").querySelector(".diff-line");
+  assert.equal(firstLine.children[2].textContent, "+ " + unsafe);
+  assert.equal(firstLine.writes, 0);
+  firstLine.handlers.get("click")();
+  const note = f.get("diff-notes").children[0].children[0];
+  note.value = "Verify the name";
+  note.handlers.get("input")();
+  await f.click("btn-diff-send");
+  assert.equal(f.get("diff-dialog").open, true);
+  assert.equal(f.get("btn-diff-send").disabled, true);
+  assert.match(f.get("diff-status").textContent, /устарел/);
+  await f.click("btn-diff-refresh");
+  const archived = f.get("diff-notes").children[0].children[0];
+  assert.equal(archived.value, "Verify the name");
+  assert.equal(archived.readOnly, true);
+  f.get("diff-files").querySelector(".diff-line").handlers.get("click")();
+  const nextNote = f.get("diff-notes").children[2].children[0];
+  nextNote.value = archived.value;
+  nextNote.handlers.get("input")();
+  await f.click("btn-diff-send");
+  const [first, second] = f.calls.filter((call) => call.route.endsWith("/diff/comment"));
+  assert.equal(first.body.comments[0].diff_rev, "v1");
+  assert.equal(second.body.comments[0].diff_rev, "v2");
+  assert.equal(second.body.comments[0].context_hash, "v2-anchor");
+  assert.equal(second.body.comments[0].text, "Verify the name");
+  assert.ok(second.body.idempotency_key);
+  assert.equal(f.get("diff-dialog").open, false);
+});
+
+test("Removing a dirty copy displays blockers before a separate force confirmation", async () => {
+  const session = { id: "s_copy", cwd: "C:/orch-wt/copy", worktree_path: "C:/orch-wt/copy",
+    worktree_branch: "orch/fixture", worktree_base_sha: "base" };
+  const f = chatFixture({ sessions: [session], request: (_method, route, body) => {
+    if (!route.endsWith("/worktree/remove")) return undefined;
+    if (!body.force) throw Object.assign(new Error("Blocked"), { status: 409, data: {
+      blockers: { active: false, dirty_files: ["fix.txt"], untracked_files: ["new.txt"], unmerged_commits: ["abc"] },
+    } });
+    const updated = { ...f.stored.get(session.id), worktree_path: "" };
+    f.stored.set(session.id, updated);
+    return { session: updated };
+  } });
+  await tick();
+  f.click("btn-remove-worktree");
+  assert.equal(f.calls.some((call) => call.route.endsWith("/worktree/remove")), false);
+  await f.click("btn-worktree-confirm");
+  assert.equal(f.get("worktree-remove-dialog").open, true);
+  const blockers = f.get("worktree-blockers").children.filter((entry) => entry.children.length);
+  assert.deepEqual(blockers.map((entry) => entry.children[0].textContent), ["fix.txt", "new.txt", "abc"]);
+  assert.equal(f.get("btn-worktree-confirm").textContent, "Удалить с изменениями");
+  await f.click("btn-worktree-confirm");
+  assert.equal(f.get("worktree-remove-dialog").open, false);
+  assert.equal(f.get("worktree-branch").textContent, "Копия удалена");
+  assert.equal(f.get("btn-send").disabled, true);
+});
 
 test("Split button opens the freshest peer, row actions select only the second pane and tag it", async () => {
   const f = splitFixture();
