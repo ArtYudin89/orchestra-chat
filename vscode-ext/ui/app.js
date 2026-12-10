@@ -9,10 +9,16 @@
     { id: "plan", label: "План (только чтение)" },
   ];
 
+  const webQuery = new URLSearchParams(window.location?.search || "");
   const bridge = typeof acquireVsCodeApi === "function"
     ? B.createVsCodeBridge(acquireVsCodeApi())
-    : B.createWebBridge({ hostId: new URLSearchParams(window.location?.search || "").get("host"),
-      ...window.__ORCH_WEB_CONFIG__, onUnavailable: (message) => showHostStatus(message) });
+    : B.createWebBridge({
+      hostId: webQuery.get("host"),
+      taskKey: webQuery.get("task") || "",
+      initialSessionId: webQuery.get("session") || "",
+      ...window.__ORCH_WEB_CONFIG__,
+      onUnavailable: (message) => showHostStatus(message),
+    });
 
   const el = {
     btnSidebar: document.getElementById("btn-sidebar"),
@@ -3909,9 +3915,22 @@
       if (token !== state.openToken || state.previewHistory || (token && !selectedId && !switched)) {
         updateControls();
       } else if (selectedId || (initialSessionId && !switched)) {
-        opening = openSession(selectedId || initialSessionId);
+        const wanted = selectedId || initialSessionId;
+        const direct = state.sessions.find((s) => s.id === wanted || (s.native_session_id && s.native_session_id === wanted));
+        const hist = !direct ? state.historyItems.find((h) => h.native_id === wanted || h.gateway_session_id === wanted) : null;
+        if (direct) opening = openSession(direct.id);
+        else if (hist) opening = hist.gateway_session_id ? openSession(hist.gateway_session_id) : previewHistoryItem(hist);
+        else if (state.taskDraft?.taskKey) {
+          const byTask = state.sessions.find((s) => !s.deleted_at && s.task_key === state.taskDraft.taskKey);
+          if (byTask) opening = openSession(byTask.id);
+          else createNewSessionDraft();
+        } else opening = openSession(wanted);
       } else if (state.taskDraft) {
-        createNewSessionDraft();
+        const byTask = state.taskDraft.taskKey
+          ? state.sessions.find((s) => !s.deleted_at && s.task_key === state.taskDraft.taskKey)
+          : null;
+        if (byTask) opening = openSession(byTask.id);
+        else createNewSessionDraft();
       } else if (state.sessions.length && !mobileChats()) {
         opening = openSession(state.sessions[0].id);
       } else {
