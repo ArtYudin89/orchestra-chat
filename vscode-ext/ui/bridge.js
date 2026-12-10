@@ -221,18 +221,39 @@
     };
   }
 
-  function createWebBridge(opts) {
-    const gatewayUrl = String((opts && opts.gatewayUrl) || "http://127.0.0.1:47452").replace(/\/$/, "");
-    const token = String((opts && opts.token) || "");
-    const workspaceCwd = String((opts && opts.workspaceCwd) || "");
-    const fetchImpl = (opts && opts.fetchImpl) || (typeof fetch === "function" ? fetch.bind(globalThis) : null);
+  function createWebBridge(opts = {}) {
+    let basePath = String(opts.basePath || "").replace(/\/$/, "");
+    let currentHost = opts.hostId || "";
+    if (basePath && !/^\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]+$/.test(basePath)) {
+      throw new Error("Некорректный путь к хосту.");
+    }
+    const fetchImpl = opts.fetchImpl || (typeof fetch === "function" ? fetch.bind(globalThis) : null);
+    const registry = "/api/chat/v1/hosts";
 
-    function authHeaders(extra) {
-      const h = Object.assign({ Accept: "application/json" }, extra || {});
-      if (token) {
-        h.Authorization = `Bearer ${token}`;
+    function fetchLocal(path, options) {
+      if (!fetchImpl) throw new Error("fetch недоступен");
+      return fetchImpl(path, { ...options, credentials: "same-origin", cache: "no-store", redirect: "error" });
+    }
+
+    function apiUrl(apiPath) {
+      if (!basePath) throw new Error("В Пульте нет настроенного хоста чата.");
+      const path = apiPath.split("?", 1)[0];
+      if (!/^\/api\/[A-Za-z0-9_/.@-]+$/.test(path) || path.split("/").slice(1).some((part) => ["", ".", ".."].includes(part))) {
+        throw new Error("Некорректный маршрут чата.");
       }
-      return h;
+      return basePath + apiPath;
+    }
+
+    async function responseJson(resp) {
+      const data = await resp.json().catch(() => null);
+      if (!resp.ok) {
+        const err = new Error((data && data.error) || `HTTP ${resp.status}`);
+        err.status = resp.status;
+        err.data = data;
+        if (err.status === 503) opts.onUnavailable?.(err.message);
+        throw err;
+      }
+      return data;
     }
 
     return {
@@ -241,33 +262,29 @@
       setState() {},
       async savePastedImage() { throw new Error("Вставка изображений доступна в VS Code."); },
       async getConfig() {
-        return { gatewayUrl, workspaceCwd, initialSessionId: opts?.initialSessionId || "",
-          taskKey: opts?.taskKey || "", projectId: opts?.projectId || "", taskTrackerUrl: opts?.taskTrackerUrl || "" };
+        let hosts = [], hostId = "";
+        if (!opts.basePath) {
+          const data = await responseJson(await fetchLocal(registry, { headers: { Accept: "application/json" } }));
+          hosts = (data?.hosts || []).filter((item) => /^[A-Za-z0-9_-]{1,64}$/.test(item.host_id));
+          const host = hosts.find((item) => item.host_id === currentHost) || hosts.find((item) => item.online) || hosts[0];
+          hostId = host?.host_id || "";
+          currentHost = hostId;
+          basePath = hostId ? `${registry}/${hostId}` : "";
+        }
+        return { basePath, hosts, hostId, workspaceCwd: opts.workspaceCwd || "", initialSessionId: opts.initialSessionId || "",
+          taskKey: opts.taskKey || "", projectId: opts.projectId || "", taskTrackerUrl: opts.taskTrackerUrl || "" };
       },
       async request(method, apiPath, body, { timeoutMs } = {}) {
-        if (!fetchImpl) {
-          throw new Error("fetch недоступен");
-        }
-        const headers = authHeaders(body !== undefined ? { "Content-Type": "application/json" } : null);
-        const resp = await fetchImpl(gatewayUrl + apiPath, {
+        const headers = { Accept: "application/json" };
+        if (body !== undefined) headers["Content-Type"] = "application/json";
+        if (["POST", "PATCH", "DELETE"].includes(method)) headers["X-Pult"] = "1";
+        const resp = await fetchLocal(apiUrl(apiPath), {
           method,
           headers,
           body: body !== undefined ? JSON.stringify(body) : undefined,
-          cache: "no-store",
           signal: timeoutMs ? AbortSignal.timeout(timeoutMs) : undefined,
         });
-        let data = null;
-        try {
-          data = await resp.json();
-        } catch (_e) {
-          data = null;
-        }
-        if (!resp.ok) {
-          const err = new Error((data && data.error) || `HTTP ${resp.status}`);
-          err.status = resp.status;
-          err.data = data;
-          throw err;
-        }
+        const data = await responseJson(resp);
         if (resp.headers && typeof resp.headers.get === "function" && resp.headers.get("X-History-Indexing") === "true" && data && typeof data === "object") {
           data._indexing = true;
         }
@@ -283,16 +300,16 @@
           while (!closed) {
             try {
               if (onStatus) onStatus("connecting", "");
-              const headers = authHeaders({ Accept: "text/event-stream" });
+              const headers = { Accept: "text/event-stream" };
               if (lastId > 0) {
                 headers["Last-Event-ID"] = String(lastId);
               }
               const streamPath = sessionId === "global" ? "/api/events"
                 : `/api/sessions/${encodeURIComponent(sessionId)}/stream?after=${lastId}`;
-              const resp = await fetchImpl(
-                gatewayUrl + streamPath,
-                { method: "GET", headers, signal: controller.signal, cache: "no-store" }
+              const resp = await fetchLocal(
+                apiUrl(streamPath), { method: "GET", headers, signal: controller.signal }
               );
+              if (!resp.ok) await responseJson(resp);
               if (!resp.ok || !resp.body) {
                 throw new Error(`SSE HTTP ${resp.status}`);
               }
@@ -324,7 +341,8 @@
             } catch (err) {
               if (closed) break;
               attempt += 1;
-              if (onStatus) onStatus("reconnecting", String(err && err.message ? err.message : err));
+              if (onStatus) onStatus(err.status === 503 ? "unavailable" : "reconnecting", String(err?.message || err));
+              if (err.status === 401 || err.status === 403) return;
               const delay = Math.min(8000, 500 * Math.pow(2, Math.min(attempt, 4)));
               await new Promise((r) => setTimeout(r, delay));
             }

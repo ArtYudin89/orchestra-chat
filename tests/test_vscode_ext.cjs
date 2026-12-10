@@ -30,6 +30,7 @@ function mountChat(fakeBridge, runtime = {}) {
         toggle: (name, on) => this.classList[on ? "add" : "remove"](name),
         add: (name) => { this.className = [...new Set([...(this.className || "").split(" "), name])].join(" ").trim(); },
         remove: (name) => { this.className = (this.className || "").split(" ").filter((c) => c !== name).join(" "); },
+        contains: (name) => (this.className || "").split(" ").includes(name),
       };
       this.selected = "";
     }
@@ -889,19 +890,17 @@ test("GatewayClient proxies loopback HTTP+SSE with Bearer token and Last-Event-I
   }
 });
 
-test("WebBridge (C2 path) sends Bearer token and parses streaming SSE response", async () => {
+test("WebBridge uses the Pult cookie and X-Pult, and receives SSE without a gateway token", async () => {
+  const basePath = "/api/chat/v1/hosts/pc";
+  const requests = [];
   const server = http.createServer((req, res) => {
-    if (req.headers.authorization !== "Bearer webtok99") {
-      res.writeHead(401, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: "No auth" }));
-      return;
-    }
-    if (req.url === "/api/sessions" && req.method === "POST") {
+    requests.push({ path: req.url, method: req.method, headers: req.headers });
+    if (req.url === `${basePath}/api/sessions` && req.method === "POST") {
       res.writeHead(201, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ session: { id: "s_web", status: "idle" } }));
       return;
     }
-    if (req.url.startsWith("/api/sessions/s_web/stream")) {
+    if (req.url.startsWith(`${basePath}/api/sessions/s_web/stream`)) {
       res.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8" });
       res.write('id: 11\nevent: text_delta\ndata: {"event_id":11,"type":"text_delta","payload":{"delta":"C2-OK"}}\n\n');
       res.end();
@@ -916,8 +915,13 @@ test("WebBridge (C2 path) sends Bearer token and parses streaming SSE response",
 
   try {
     const wb = bridge.createWebBridge({
-      gatewayUrl: `http://127.0.0.1:${port}`,
-      token: "webtok99",
+      basePath,
+      fetchImpl(path, options) {
+        assert.equal(options.credentials, "same-origin");
+        assert.equal(options.redirect, "error");
+        assert.ok(path.startsWith(basePath + "/api/"));
+        return fetch(`http://127.0.0.1:${port}${path}`, options);
+      },
       workspaceCwd: "C:/workspace/project",
     });
     const created = await wb.request("POST", "/api/sessions", { provider: "codex" });
@@ -933,6 +937,10 @@ test("WebBridge (C2 path) sends Bearer token and parses streaming SSE response",
     });
     assert.equal(ev.event_id, 11);
     assert.equal(ev.payload.delta, "C2-OK");
+    assert.equal(requests[0].headers["x-pult"], "1");
+    assert.equal(requests[1].headers["last-event-id"], "10");
+    assert.equal(requests[1].headers["x-pult"], undefined);
+    assert.ok(requests.every((r) => !r.headers.authorization && !/[?&](ticket|token)=/.test(r.path)));
   } finally {
     server.close();
   }
@@ -941,6 +949,68 @@ test("WebBridge (C2 path) sends Bearer token and parses streaming SSE response",
 const tick = () => new Promise(setImmediate);
 const clickEvent = () => ({ stopPropagation() {}, preventDefault() {} });
 
+test("C2 selects a registered host and reports a 503 with its status", async () => {
+  const paths = [], unavailable = [];
+  const web = bridge.createWebBridge({ hostId: "second", onUnavailable: (text) => unavailable.push(text),
+    async fetchImpl(path, options) {
+      paths.push(path);
+      assert.equal(options.credentials, "same-origin");
+      if (path === "/api/chat/v1/hosts") return new Response(JSON.stringify({ hosts: [
+        { host_id: "first", label: "Online", online: true }, { host_id: "second", label: "Offline", online: false },
+      ] }));
+      assert.equal(options.headers["X-Pult"], "1");
+      return new Response(JSON.stringify({ error: "Шлюз хоста недоступен." }), { status: 503 });
+    },
+  });
+  const config = await web.getConfig();
+  assert.equal(config.hosts.length, 2);
+  assert.equal(config.hostId, "second");
+  await assert.rejects(web.request("PATCH", "/api/sessions/s_one", { title: "Draft" }), { status: 503 });
+  assert.deepEqual(unavailable, ["Шлюз хоста недоступен."]);
+  assert.deepEqual(paths, ["/api/chat/v1/hosts", "/api/chat/v1/hosts/second/api/sessions/s_one"]);
+});
+
+test("C2 mobile opens the list first and keeps a failed draft and its key across chat navigation", async () => {
+  const session = { id: "s_mobile", provider: "codex", status: "idle" };
+  let failed = false;
+  const f = chatFixture({ kind: "web", sessions: [session, { id: "s_other" }],
+    config: { basePath: "/api/chat/v1/hosts/pc", hostId: "pc", hosts: [{ host_id: "pc", label: "ПК", online: true }] },
+    runtime: { window: { matchMedia: (query) => ({ matches: query === "(max-width: 760px)", addEventListener() {} }) } },
+    request(method, route) {
+      if (method !== "POST" || route !== "/api/sessions/s_mobile/messages") return undefined;
+      if (failed) return { message_id: 9 };
+      failed = true;
+      throw Object.assign(new Error("Шлюз хоста недоступен."), { status: 503 });
+    },
+  });
+  await tick();
+  assert.match(f.get("shell").className, /web-ui/);
+  assert.doesNotMatch(f.get("shell").className, /web-show-chat/);
+  assert.equal(f.get("web-host-label").hidden, false);
+  await f.row(session.id).handlers.get("click")();
+  assert.match(f.get("shell").className, /web-show-chat/);
+  const input = f.get("input-text");
+  input.value = "Мобильный черновик";
+  await f.click("btn-send");
+  assert.equal(input.value, "Мобильный черновик");
+  assert.match(f.get("banner").textContent, /Шлюз хоста недоступен/);
+  f.click("btn-chat-back");
+  assert.doesNotMatch(f.get("shell").className, /web-show-chat/);
+  await f.row("s_other").handlers.get("click")();
+  assert.equal(input.value, "");
+  f.click("btn-chat-back");
+  await f.row(session.id).handlers.get("click")();
+  assert.equal(input.value, "Мобильный черновик");
+  await f.click("btn-send");
+  const [first, second] = f.calls.filter((call) => call.route === "/api/sessions/s_mobile/messages");
+  assert.ok(first.body.idempotency_key);
+  assert.equal(second.body.idempotency_key, first.body.idempotency_key);
+  assert.equal(input.value, "");
+  const css = fs.readFileSync(path.join(__dirname, "../vscode-ext/ui/app.css"), "utf8");
+  assert.match(css, /@media \(max-width: 760px\)[\s\S]*\.web-ui\.web-show-chat \.sidebar \{ display: none; \}/);
+  assert.match(css, /\.web-ui \.perm-actions button,[\s\S]*min-height: 44px/);
+});
+
 function deferred() {
   let resolve;
   const promise = new Promise((done) => { resolve = done; });
@@ -948,10 +1018,11 @@ function deferred() {
 }
 
 function chatFixture({ sessions = [], items = [], models = [], quotas = [], workspaceCwd = "", taskTrackerUrl = "",
-  request, runtime, saved = {}, config = {} } = {}) {
+  request, runtime, saved = {}, config = {}, kind } = {}) {
   const stored = new Map(sessions.map((s) => [s.id, { provider: "codex", status: "idle", mode: "default", ...s }]));
   const fixture = { calls: [], streams: [], notices: [], statuses: [], externals: [], saved, stored };
   const fakeBridge = {
+    kind,
     async getConfig() { return { workspaceCwd, taskTrackerUrl, ...config }; },
     async showDiff(before, after, title) { fixture.diff = [before, after, title]; },
     async openExternal(url) { fixture.externals.push(url); },
@@ -2409,7 +2480,8 @@ test("Both transports reconnect to global SSE using the last delivered event ID"
   const port = server.address().port;
   const client = new ext.GatewayClient({ port });
   client.readToken = () => "test-host";
-  const web = bridge.createWebBridge({ gatewayUrl: `http://127.0.0.1:${port}`, token: "test-web" });
+  const basePath = "/api/chat/v1/hosts/pc";
+  const web = bridge.createWebBridge({ basePath, fetchImpl: (path, opts) => fetch(`http://127.0.0.1:${port}${path}`, opts) });
   async function receive(subscribe) {
     const seen = [];
     let stop;
@@ -2433,10 +2505,10 @@ test("Both transports reconnect to global SSE using the last delivered event ID"
       receive((onEvent) => client.openSseStream("global", 0, onEvent)),
       receive((onEvent) => web.subscribeGlobalEvents(onEvent)),
     ]);
-    for (const auth of ["Bearer test-host", "Bearer test-web"]) {
-      assert.deepEqual(requests.filter((r) => r[1] === auth),
-        [["/api/events", auth, undefined], ["/api/events", auth, "9"]]);
-    }
+    assert.deepEqual(requests.filter((r) => r[1] === "Bearer test-host"),
+      [["/api/events", "Bearer test-host", undefined], ["/api/events", "Bearer test-host", "9"]]);
+    assert.deepEqual(requests.filter((r) => !r[1]),
+      [[`${basePath}/api/events`, undefined, undefined], [`${basePath}/api/events`, undefined, "9"]]);
   } finally {
     server.closeAllConnections();
     server.close();
@@ -2659,9 +2731,17 @@ test("End-to-end integration: GatewayClient & WebBridge against real Python 3.9 
     assert.ok(pills.some((p) => p.provider === "zai" && p.label === "z.ai (GLM)"));
 
     const token = fs.readFileSync(tokenPath, "utf8").trim();
+    const basePath = "/api/chat/v1/hosts/pc";
     const wb = bridge.createWebBridge({
-      gatewayUrl: `http://127.0.0.1:${port}`,
-      token,
+      basePath,
+      // Pult's browser boundary is tested in test_chat_c2.py. This adapter tests the real gateway contract.
+      fetchImpl(path, options) {
+        assert.equal(options.credentials, "same-origin");
+        assert.equal(options.headers.Authorization, undefined);
+        return fetch(`http://127.0.0.1:${port}${path.slice(basePath.length)}`, {
+          ...options, headers: { ...options.headers, Authorization: `Bearer ${token}` },
+        });
+      },
       workspaceCwd: pultDir,
       taskKey: "PROJ-118",
     });

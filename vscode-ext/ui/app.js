@@ -11,7 +11,8 @@
 
   const bridge = typeof acquireVsCodeApi === "function"
     ? B.createVsCodeBridge(acquireVsCodeApi())
-    : B.createWebBridge(window.__ORCH_WEB_CONFIG__ || {});
+    : B.createWebBridge({ hostId: new URLSearchParams(window.location?.search || "").get("host"),
+      ...window.__ORCH_WEB_CONFIG__, onUnavailable: (message) => showHostStatus(message) });
 
   const el = {
     btnSidebar: document.getElementById("btn-sidebar"),
@@ -159,6 +160,8 @@
   };
   const byId = (id) => document.getElementById(id);
   const shell = byId("shell");
+  const webMode = bridge.kind === "web";
+  const webDrafts = new Map();
   const splitToggle = byId("btn-split-view");
   const secondaryPane = byId("secondary-pane");
   const splitResizer = byId("split-resizer");
@@ -235,6 +238,40 @@
     chat.view.banner.textContent = text;
     if (isError && canRetry(chat)) chat.view.banner.appendChild(retryButton(chat));
     updateDismissButton(chat);
+  }
+
+  function showHostStatus(message = "", reconnect = false) {
+    if (!webMode) return;
+    const status = byId("web-host-status");
+    status.textContent = message;
+    status.hidden = !message;
+    byId("btn-host-retry").hidden = !reconnect;
+  }
+
+  function mobileChats() {
+    return webMode && window.matchMedia?.("(max-width: 760px)").matches;
+  }
+
+  function showMobileChat(open) {
+    if (webMode) shell.classList.toggle("web-show-chat", open);
+  }
+
+  function webDraftId(chat) {
+    return selectedId(chat) || (chat.previewHistory ? `history:${chat.previewHistory.native_id}` : "new");
+  }
+
+  function saveWebDraft(chat) {
+    if (!webMode) return;
+    const value = draft(chat);
+    if (value.text || value.attachments.length) webDrafts.set(webDraftId(chat), value);
+    else webDrafts.delete(webDraftId(chat));
+  }
+
+  function restoreWebDraft(chat) {
+    if (!webMode) return;
+    const id = webDraftId(chat);
+    restoreDraft(chat, webDrafts.get(id) || { text: "", attachments: [], key: "" });
+    webDrafts.delete(id);
   }
 
   // Banner of an opened or reconnected chat. A reroute notice replaces the filter error it explains.
@@ -1638,8 +1675,14 @@
   function subscribeSessionList() {
     state.unsubscribeGlobal?.();
     state.unsubscribeGlobal = bridge.subscribeGlobalEvents?.(handleGlobalEvent, (status, detail) => {
-      if (status === "reconnecting") setConnDot("warn", detail || "Переподключаюсь к шлюзу…");
-      if (status === "connected") setConnDot("ok", "Поток шлюза подключён");
+      if (["reconnecting", "unavailable"].includes(status)) {
+        setConnDot("warn", detail || "Переподключаюсь к шлюзу…");
+        showHostStatus(status === "unavailable" ? "Шлюз хоста недоступен." : "Связь с хостом прервана. Переподключаюсь…");
+      }
+      if (status === "connected") {
+        setConnDot("ok", "Поток шлюза подключён");
+        showHostStatus();
+      }
     });
   }
 
@@ -2374,13 +2417,16 @@
 
   async function previewHistoryItem(item, chat = state) {
     if (chat === state) {
+      showMobileChat(true);
       el.sidebar.classList.remove("drawer-open");
       if (sameHistory(secondary.previewHistory || secondary.activeSession, item)) closeSecondary();
     }
     const token = ++chat.openToken;
+    saveWebDraft(chat);
     detachStream(chat);
     clearConversation(chat);
     chat.previewHistory = item;
+    restoreWebDraft(chat);
     if (chat === state) {
       const target = historyTarget(item);
       if (target) el.selProvider.value = target;
@@ -2461,16 +2507,21 @@
   }
 
   async function openSession(sessionId, chat = state) {
-    if (chat === state) el.sidebar.classList.remove("drawer-open");
+    if (chat === state) {
+      showMobileChat(true);
+      el.sidebar.classList.remove("drawer-open");
+    }
     const other = chat === state ? secondary : state;
     if (selectedId(other) === sessionId) {
       closeSecondary();
       if (chat === secondary) return;
     }
     const token = ++chat.openToken;
+    saveWebDraft(chat);
     detachStream(chat);
     clearConversation(chat);
     chat.openingId = sessionId;
+    restoreWebDraft(chat);
     markSelectedRow();
     refreshChatControls(chat);
     let res;
@@ -2478,7 +2529,9 @@
       res = await bridge.request("GET", `/api/sessions/${encodeURIComponent(sessionId)}`);
     } catch (err) {
       if (token !== chat.openToken) return;
+      saveWebDraft(chat);
       chat.openingId = "";
+      restoreWebDraft(chat);
       markSelectedRow();
       refreshChatControls(chat);
       showBanner(`Не удалось открыть чат: ${err.message}`, true, chat);
@@ -2532,6 +2585,7 @@
     const session = chat.activeSession;
     const eventId = chat.renderedReplyEventId;
     if (document.visibilityState === "hidden" || !state.quotaVisible || !session || session.deleted_at ||
+        (chat === state && mobileChats() && !shell.classList.contains("web-show-chat")) ||
         !eventId || eventId <= (session.read_reply_event_id || 0) || eventId === chat.readReplyRequest ||
         (chat === secondary && (!state.secondaryOpen || !wideEnough()))) return;
     chat.readReplyRequest = eventId;
@@ -2542,8 +2596,11 @@
 
   function createNewSessionDraft() {
     ++state.openToken;
+    saveWebDraft(state);
     detachStream();
     clearConversation();
+    showMobileChat(true);
+    restoreWebDraft(state);
     if (state.newSessionDraft) {
       restoreDraft(state, state.newSessionDraft);
       state.newSessionDraft = null;
@@ -2678,7 +2735,7 @@
 
   async function sendMessage(immediate = false, retry = null, chat = state) {
     const token = chat.openToken;
-    if (chat.openingId) return;
+    if (chat.openingId || chat.sendingToken === token) return;
     let session = chat.activeSession;
     if (session?.deleted_at || worktreeRemoved(session)) return;
     if (chat === secondary && !session) return;
@@ -2692,6 +2749,7 @@
     else if (!chat.pendingDraftKey) chat.pendingDraftKey = genUuid();
     const idempotencyKey = retry ? genUuid() : chat.pendingDraftKey;
     const attachments = draftAttachments.map(({ previewDataUrl, ...item }) => item);
+    chat.sendingToken = token;
     chat.view.btnSend.disabled = true;
 
     try {
@@ -2786,6 +2844,7 @@
       if (retry) chat.retrying = false;
       showBanner(`Ошибка отправки: ${err.message}`, true, chat);
     } finally {
+      if (chat.sendingToken === token) chat.sendingToken = null;
       if (retry && token === chat.openToken) { chat.retrying = false; refreshChatControls(chat); }
     }
   }
@@ -3121,6 +3180,27 @@
   function wireEvents() {
     wireWorktrees();
     wireSplitView();
+    if (webMode) {
+      shell.classList.add("web-ui");
+      byId("web-host-controls").hidden = false;
+      byId("btn-chat-back").hidden = false;
+      byId("btn-chat-back").addEventListener("click", () => {
+        showMobileChat(false);
+        el.sessionList.focus();
+      });
+      byId("btn-host-retry").addEventListener("click", bootstrap);
+      byId("web-host").addEventListener("change", (event) => {
+        const target = event.currentTarget;
+        if ((draft(state).text.trim() || draft(secondary).text.trim() || webDrafts.size) &&
+            !window.confirm("Переключить хост и закрыть черновики этого хоста?")) {
+          target.value = target.dataset.selected;
+          return;
+        }
+        const url = new URL(window.location.href);
+        url.searchParams.set("host", target.value);
+        window.location.replace(url.href);
+      });
+    }
     const selectList = (mode) => {
       closeSessionMenu();
       state.listMode = mode;
@@ -3454,7 +3534,7 @@
       if (boot !== state.bootstrapToken) return;
       state.quotaVisible = !cfg || cfg.visible !== false;
       state.workspaceCwd = (cfg && cfg.workspaceCwd) || "";
-      state.taskTrackerUrl = (cfg?.taskTrackerUrl || "").replace(/\/+$/, "");
+      state.taskTrackerUrl = (cfg?.taskTrackerUrl || (webMode ? window.location?.origin : "") || "").replace(/\/+$/, "");
       if (!token && taskKeyPattern.test(cfg?.taskKey || "")) {
         state.taskDraft = { taskKey: cfg.taskKey, projectId: cfg.projectId || "", cwd: cfg.workspaceCwd };
         if (cfg.workspaceCwd) state.projectCwd = cfg.workspaceCwd;
@@ -3464,10 +3544,24 @@
         el.btnAttachFile.hidden = true;
         el.btnAttachSel.hidden = true;
         el.btnPickFiles.hidden = true;
+        byId("btn-attach-menu").hidden = true;
+        el.inputText.placeholder = "Напишите сообщение…";
+        const select = byId("web-host");
+        const hosts = cfg?.hosts || [];
+        select.replaceChildren(...hosts.map((host) => {
+          const option = document.createElement("option");
+          option.value = host.host_id;
+          option.textContent = host.online ? host.label : `${host.label} · нет связи`;
+          return option;
+        }));
+        select.value = select.dataset.selected = cfg?.hostId || "";
+        byId("web-host-label").hidden = !hosts.length;
+        if (!cfg?.basePath) throw new Error("В Пульте нет настроенных хостов чата.");
       }
       await bridge.request("GET", "/api/health");
       if (boot !== state.bootstrapToken) return;
       setConnDot("ok", "Локальный шлюз доступен");
+      showHostStatus();
       showBanner("", false);
       await Promise.all([loadModels(), loadQuotas(), loadSessions(), loadHistory(), loadProjects(), refreshDraftGit()]);
       if (boot !== state.bootstrapToken) return;
@@ -3478,7 +3572,7 @@
         opening = openSession(selectedId || cfg.initialSessionId);
       } else if (state.taskDraft) {
         createNewSessionDraft();
-      } else if (state.sessions.length) {
+      } else if (state.sessions.length && !mobileChats()) {
         opening = openSession(state.sessions[0].id);
       } else {
         updateControls();
@@ -3488,7 +3582,8 @@
     } catch (err) {
       if (boot !== state.bootstrapToken) return;
       setConnDot("danger", `Шлюз недоступен: ${err.message}`);
-      showBanner(`Локальный шлюз недоступен: ${err.message}. Проверьте python -m gateway serve или нажмите «Перезапустить шлюз».`, true);
+      if (webMode) showHostStatus(err.message, true);
+      else showBanner(`Локальный шлюз недоступен: ${err.message}. Проверьте python -m gateway serve или нажмите «Перезапустить шлюз».`, true);
     }
   }
 

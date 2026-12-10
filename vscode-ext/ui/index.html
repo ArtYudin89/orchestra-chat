@@ -12,6 +12,12 @@
     <header class="topbar">
       <div class="topbar-row">
         <button type="button" class="icon-btn" id="btn-sidebar" title="Список чатов" aria-label="Список чатов">☰</button>
+        <button type="button" class="btn web-chat-back" id="btn-chat-back" hidden>← Чаты</button>
+        <div class="web-host-controls" id="web-host-controls" hidden>
+          <label id="web-host-label" hidden>Хост <select id="web-host" aria-label="Хост чата"></select></label>
+          <span id="web-host-status" role="status" hidden></span>
+          <button type="button" class="btn small" id="btn-host-retry" hidden>Переподключить</button>
+        </div>
         <div class="selectors">
           <select id="sel-provider" aria-label="Провайдер"></select>
           <select id="sel-model" aria-label="Модель"></select>
@@ -84,7 +90,7 @@
           <button type="button" class="seg-btn" id="list-archive" aria-pressed="false" hidden>Архив (0)</button>
           <button type="button" class="seg-btn" id="list-deleted" aria-pressed="false" hidden>Удалённые (0)</button>
         </div>
-        <div class="session-list" id="session-list">
+        <div class="session-list" id="session-list" tabindex="-1">
           <p class="empty-hint">Загружаю историю…</p>
         </div>
       </aside>

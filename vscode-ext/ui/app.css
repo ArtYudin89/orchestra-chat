@@ -802,3 +802,55 @@ button.diff-line:hover { background: var(--bg-input); }
   .sidebar-resizer { display: none; }
   .session-meta { flex-wrap: wrap; justify-content: flex-start; }
 }
+
+.web-chat-back { display: none; }
+.web-host-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; min-width: 0; }
+.web-host-controls label { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.web-host-controls select {
+  min-width: 0;
+  max-width: min(50vw, 260px);
+  padding: 4px 8px;
+  font: inherit;
+  color: var(--fg);
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+#web-host-status { color: var(--warn); overflow-wrap: anywhere; }
+
+@media (max-width: 760px) {
+  .web-ui { height: 100dvh; }
+  .web-ui .body-split { display: block; }
+  .web-ui #btn-sidebar,
+  .web-ui #btn-split-view,
+  .web-ui #secondary-pane,
+  .web-ui .sidebar-resizer,
+  .web-ui .split-resizer,
+  .web-ui:not(.web-show-chat) .selectors,
+  .web-ui:not(.web-show-chat) .draft-worktree,
+  .web-ui:not(.web-show-chat) .handoff-bar,
+  .web-ui:not(.web-show-chat) #btn-handoff,
+  .web-ui:not(.web-show-chat) #primary-pane,
+  .web-ui.web-show-chat .sidebar { display: none; }
+  .web-ui.web-show-chat .web-chat-back { display: inline-flex; align-items: center; }
+  .web-ui .sidebar {
+    display: flex;
+    position: static;
+    width: 100% !important;
+    height: 100%;
+    border: 0;
+  }
+  .web-ui #primary-pane { width: 100%; height: 100%; }
+  .web-ui .session-meta { flex-wrap: wrap; justify-content: flex-start; }
+  .web-ui .perm-actions button,
+  .web-ui .web-chat-back,
+  .web-ui #btn-new-chat,
+  .web-ui #btn-diff,
+  .web-ui #btn-send,
+  .web-ui .web-host-controls select,
+  .web-ui #btn-host-retry { min-height: 44px; }
+  .web-ui .perm-actions button { flex: 1 1 auto; min-width: 44px; }
+  .web-ui #input-text { font-size: 16px; }
+  .web-ui .diff-dialog { max-height: calc(100dvh - 24px); }
+  .web-ui .diff-dialog footer button { min-height: 44px; }
+}
