@@ -28,12 +28,35 @@
           </label>
         </div>
         <div class="topbar-actions">
+          <button type="button" class="btn small" id="btn-design" aria-controls="design-panel" aria-expanded="false" hidden>Design Mode</button>
           <button type="button" class="btn small" id="btn-split-view" title="Открыть вторую колонку для параллельного чата" aria-controls="secondary-pane" aria-pressed="false">2 колонки</button>
           <button type="button" class="btn small ghost" id="btn-handoff" title="Передать этот чат другой модели" hidden>Передать ⇄</button>
           <button type="button" class="btn small" id="btn-new-chat" title="Новый чат">+ Чат</button>
           <button type="button" class="icon-btn" id="btn-open-tab" title="Открыть чат во вкладке редактора">↗</button>
         </div>
       </div>
+      <section class="design-panel" id="design-panel" aria-label="Design Mode" hidden>
+        <div class="design-controls">
+          <label for="design-url">URL</label>
+          <input id="design-url" type="url" placeholder="http://localhost:3000" spellcheck="false" autocomplete="off">
+          <button type="button" class="btn small primary" id="btn-design-start">Открыть Chrome</button>
+          <button type="button" class="btn small" id="btn-design-stop" disabled>Остановить</button>
+        </div>
+        <p class="muted" id="design-status" role="status" hidden></p>
+        <div class="design-preview" id="design-preview" hidden>
+          <div id="design-image"></div>
+          <div class="design-preview-body">
+            <code id="design-selector"></code>
+            <span class="muted" id="design-capture-url"></span>
+            <label for="design-comment">Комментарий</label>
+            <textarea id="design-comment" rows="2" maxlength="4000"></textarea>
+            <div class="design-controls">
+              <button type="button" class="btn small primary" id="btn-design-send">Отправить в чат</button>
+              <button type="button" class="btn small" id="btn-design-dismiss">Отклонить</button>
+            </div>
+          </div>
+        </div>
+      </section>
       <div class="draft-worktree" id="draft-worktree" hidden>
         <label><input id="new-worktree" type="checkbox" disabled> Отдельная копия (worktree)</label>
         <button type="button" class="btn small" id="btn-race" disabled>Гонка (2 модели)</button>

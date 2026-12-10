@@ -119,7 +119,8 @@ function mountChat(fakeBridge, runtime = {}) {
   const source = fs.readFileSync(path.join(__dirname, "../vscode-ext/ui/app.js"), "utf8");
   elements.document = document;
   vm.runInNewContext(source, { document, URLSearchParams, setTimeout() {}, clearTimeout() {}, ...runtime, window: {
-    OrchRender: render, OrchBridge: { createWebBridge: () => fakeBridge }, addEventListener() {}, ...runtime.window,
+    OrchRender: render, OrchBridge: { createWebBridge: () => fakeBridge, createVsCodeBridge: () => fakeBridge },
+    addEventListener() {}, ...runtime.window,
   } });
   return elements;
 }
@@ -1026,6 +1027,10 @@ function chatFixture({ sessions = [], items = [], models = [], quotas = [], work
     async getConfig() { return { workspaceCwd, taskTrackerUrl, ...config }; },
     async showDiff(before, after, title) { fixture.diff = [before, after, title]; },
     async openExternal(url) { fixture.externals.push(url); },
+    async savePastedImage(payload) {
+      fixture.image = payload;
+      return { path: "C:/uploads/design-element.png", name: payload.name };
+    },
     getState: () => fixture.saved,
     setState(value) { fixture.saved = value; },
     onHostPush(fn) { fixture.push = fn; },
@@ -1111,6 +1116,129 @@ function chatFixture({ sessions = [], items = [], models = [], quotas = [], work
     .find((b) => b.dataset.confirm === choice).handlers.get("click")(clickEvent());
   return fixture;
 }
+
+test("Design Mode overlay ignores synthetic clicks and never captures form controls or private nodes", () => {
+  const { execFileSync } = require("node:child_process");
+  const script = execFileSync("python", ["-X", "utf8", "-c",
+    "from gateway.design_mode import overlay; print(overlay(set()))"], {
+    cwd: path.join(__dirname, ".."), encoding: "utf8",
+  });
+  const handlers = new Map();
+  const bindingCalls = [];
+  const box = { x: 0, y: 0, left: 0, top: 0, right: 40, bottom: 20, width: 40, height: 20 };
+  const publicText = { data: "Visible", parentElement: null };
+  let protectedNodes = [];
+  class Element {
+    constructor(tag, isPrivate = false) {
+      this.localName = tag;
+      this.classList = [];
+      this.isPrivate = isPrivate;
+      this.style = { setProperty() {} };
+    }
+    get value() { throw new Error("The overlay read form data"); }
+    getRootNode() { return document; }
+    closest(selector) {
+      return selector.includes("input") && (this.isPrivate || ["input", "textarea", "select"].includes(this.localName))
+        ? this : null;
+    }
+    getAttribute() { return null; }
+    getBoundingClientRect() { return box; }
+    getClientRects() { return [box]; }
+    querySelectorAll() { return []; }
+    contains(node) { return node === publicText; }
+  }
+  const document = {
+    createElement: (tag) => new Element(tag),
+    querySelectorAll: (selector) => selector.includes("input") ? protectedNodes : [],
+    createRange: () => ({ selectNodeContents() {}, getClientRects: () => [box] }),
+    createTreeWalker: () => {
+      const nodes = [publicText, ...protectedNodes.map((parentElement) => ({
+        parentElement, get data() { throw new Error("The overlay read protected text"); },
+      }))];
+      return { nextNode: () => nodes.shift() };
+    },
+    documentElement: { clientWidth: 700, clientHeight: 480 },
+  };
+  const window = { addEventListener: (name, handler) => handlers.set(name, handler) };
+  const context = vm.createContext({ window, top: window, document, Element, NodeFilter: { SHOW_TEXT: 4 },
+    CSS: { escape: (value) => value }, innerWidth: 700, innerHeight: 480, scrollX: 0, scrollY: 0, devicePixelRatio: 1,
+    location: { origin: "http://localhost", protocol: "http:", hostname: "localhost", href: "http://localhost/" },
+    getComputedStyle: () => ({ getPropertyValue: () => "" }), orchDesignClick: (id) => bindingCalls.push(id),
+  });
+  vm.runInContext(script, context);
+  const click = (el, isTrusted = true) => handlers.get("click")({
+    isTrusted, button: 0, composedPath: () => [el], preventDefault() {}, stopImmediatePropagation() {},
+  });
+  const button = new Element("button");
+  button.isConnected = true;
+  publicText.parentElement = button;
+  const password = new Element("input");
+  const privateNode = new Element("span", true);
+  for (const target of [password, new Element("textarea"), new Element("select"), privateNode]) click(target);
+  click(button, false);
+  assert.deepEqual(bindingCalls, []);
+  protectedNodes = [password, privateNode];
+  click(button);
+  assert.deepEqual(bindingCalls, ["1"]);
+  const capture = context.orchDesignRead(1);
+  assert.equal(capture.unsafe, true);
+  assert.equal(capture.text_snippet, "Visible");
+});
+
+test("Local Design Mode previews an SSE capture, then sends its comment and an image without replacing the draft", async () => {
+  const session = { id: "s_design", title: "Review", provider: "codex", status: "idle" };
+  const artifact = "d_" + "a".repeat(32);
+  const base64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jWZkAAAAASUVORK5CYII=";
+  const element = { schema: "element/v1", url: "http://localhost:3100/view",
+    selector: '<img src=x onerror="alert(1)">', artifact_id: artifact, styles: { color: "red" } };
+  const request = (method, route) => {
+    if (route === "/api/health") return { design_mode: true };
+    if (route === "/api/design/status") return { running: false };
+    if (route === "/api/design/start") return { running: true, url: element.url };
+    if (route === "/api/design/stop") return { running: false };
+    if (route === "/api/design/artifacts/" + artifact) return { mime: "image/png", base64 };
+    if (method === "POST" && route.endsWith("/messages")) return { message_id: 2 };
+  };
+  const f = chatFixture({ kind: "vscode", runtime: { acquireVsCodeApi() {} }, sessions: [session], request });
+  await tick();
+  assert.equal(f.get("btn-design").hidden, false);
+  await f.click("btn-design");
+  f.get("design-url").value = element.url;
+  await f.click("btn-design-start");
+  assert.equal(f.get("btn-design-stop").disabled, false);
+  f.global({ type: "snapshot", payload: { sessions: [session], through_event_id: 0 } });
+  f.global({ type: "design_captured", event_id: 1, payload: { element, artifact_id: artifact } });
+  await tick();
+  assert.equal(f.get("design-preview").hidden, false);
+  assert.equal(f.get("design-selector").textContent, element.selector);
+  assert.equal(f.get("design-selector").writes, 0);
+  assert.equal(f.get("design-image").children[0].src, "data:image/png;base64," + base64);
+  assert.equal(f.calls.some((call) => call.route.endsWith("/messages")), false);
+  f.get("input-text").value = "Черновик";
+  f.get("design-comment").value = "Поменяй цвет";
+  await f.click("btn-design-send");
+  const send = f.calls.find((call) => call.route === "/api/sessions/s_design/messages");
+  assert.match(send.body.text, /Поменяй цвет[\s\S]*element\/v1/);
+  assert.equal(send.body.attachments[0].type, "image");
+  assert.equal(send.body.attachments[0].path, "C:/uploads/design-element.png");
+  assert.equal(f.image.base64, base64);
+  assert.equal(f.get("input-text").value, "Черновик");
+  assert.equal(f.get("design-preview").hidden, true);
+  f.global({ type: "design_captured", event_id: 2, payload: { element: { ...element, artifact_id: null } } });
+  await tick();
+  await f.click("btn-design-dismiss");
+  assert.equal(f.get("design-preview").hidden, true);
+  assert.equal(f.calls.filter((call) => call.route.endsWith("/messages")).length, 1);
+  await f.click("btn-design-stop");
+  assert.equal(f.get("btn-design-stop").disabled, true);
+
+  const remote = chatFixture({ kind: "web", sessions: [session], request, config: { basePath: "/mock" } });
+  await tick();
+  remote.global({ type: "snapshot", payload: { sessions: [session], through_event_id: 0 } });
+  remote.global({ type: "design_captured", event_id: 1, payload: { element } });
+  assert.equal(remote.get("btn-design").hidden, true);
+  assert.equal(remote.calls.some((call) => call.route.startsWith("/api/design/")), false);
+});
 
 test("A completed chat refreshes while another chat changes and a third is removed", async () => {
   const first = { id: "s_finishing", title: "First", status: "working", last_event_id: 10,

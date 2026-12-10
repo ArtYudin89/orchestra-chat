@@ -634,6 +634,69 @@ html, body {
   flex-shrink: 0;
 }
 
+.design-panel {
+  display: grid;
+  gap: 8px;
+  padding: 8px 12px;
+  border-top: 1px solid var(--vscode-panel-border);
+}
+
+.design-panel [hidden], .design-panel[hidden] {
+  display: none;
+}
+
+.design-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.design-controls input {
+  flex: 1 1 160px;
+}
+
+.design-panel input, .design-panel textarea {
+  min-width: 0;
+  padding: 4px 6px;
+  border: 1px solid var(--vscode-input-border, var(--vscode-panel-border));
+  background: var(--vscode-input-background);
+  color: var(--vscode-input-foreground);
+  font: inherit;
+}
+
+.design-panel p {
+  margin: 0;
+}
+
+.design-preview {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  padding-block: 8px;
+  border-top: 1px solid var(--vscode-panel-border);
+}
+
+.design-preview img {
+  max-width: min(100%, 220px);
+  max-height: 128px;
+  object-fit: contain;
+}
+
+.design-preview-body {
+  flex: 1 1 180px;
+  min-width: 0;
+  display: grid;
+  gap: 4px;
+  overflow-wrap: anywhere;
+}
+
+.design-panel textarea {
+  resize: vertical;
+  margin-bottom: 4px;
+}
+
 .attachments {
   display: flex;
   flex-wrap: wrap;

@@ -1,4 +1,5 @@
 """Loopback HTTP/1.1 API. SQLite is also the source for live SSE delivery."""
+import base64
 from collections import OrderedDict
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -17,6 +18,7 @@ from urllib.parse import parse_qs, urlsplit
 from . import VERSION
 from . import worktree
 from .catalog import Catalog, Quotas
+from .design_mode import ARTIFACT_ID, DesignMode
 from .history import HISTORY_LIMIT
 from .locks import ProviderBusy, ProviderLocks, clean_droid_settings
 from .manager import DEFAULT_AUTOSLEEP_SEC, Manager, field, identifier, workspace
@@ -137,6 +139,7 @@ class Gateway:
                 links_path = Path(home) / ".claude/state/peer-links.jsonl"
             self.manager = Manager(self.store, self.catalog, locks, peer_links_path=links_path, autosleep_sec=autosleep_sec,
                                    worktree_root=environment.get("ORCH_WORKTREE_ROOT"))
+            self.manager.design = DesignMode(data_dir, environment, self.redactor, self.manager.design_captured)
             self.quotas = Quotas(local, quota_factory)
             self.tickets = Tickets()
             clean_droid_settings()
@@ -148,6 +151,9 @@ class Gateway:
                 self.store.close()
             self.state_lock.release("gateway", self.instance)
             raise
+
+    def stop(self):
+        self.manager.stop()
 
     def close(self):
         try:
@@ -200,13 +206,15 @@ class GatewayServer(ThreadingHTTPServer):
 
     def server_close(self):
         app, self.app = self.app, None
-        if app:
-            app.manager.stop()
         try:
-            super().server_close()
-        finally:
             if app:
-                app.close()
+                app.stop()
+        finally:
+            try:
+                super().server_close()
+            finally:
+                if app:
+                    app.close()
 
 
 def integer(value, maximum):
@@ -354,6 +362,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.preflight()
             elif stream:
                 self.stream(stream, query)
+            elif self.command == "GET" and self.url.path.startswith("/api/design/artifacts/"):
+                self.design_artifact()
             else:
                 self.json(*self.dispatch(query, match))
         except ApiError as exc:
@@ -372,6 +382,29 @@ class Handler(BaseHTTPRequestHandler):
             return self.handle_api
         raise AttributeError(name)
 
+    def local_design_client(self):
+        return (self.client_address[0] == "127.0.0.1"
+                and not any(name in self.headers for name in ("Forwarded", "X-Forwarded-For", "X-Pult"))
+                and (self.origin is None or WEBVIEW.fullmatch(self.origin)
+                     or self.origin == "http://" + self.headers["Host"]))
+
+    def design_artifact(self):
+        if not self.local_design_client():
+            raise ApiError(403, "Design Mode доступен локально.")
+        identifier = self.url.path.removeprefix("/api/design/artifacts/")
+        if not ARTIFACT_ID.fullmatch(identifier):
+            raise ApiError(404, "Снимок элемента недоступен.")
+        png = self.app.manager.design.artifact(identifier)
+        if self.headers.get("Accept") == "application/json":
+            # The VS Code host bridge transports JSON, including image previews.
+            png = encode({"mime": "image/png", "base64": base64.b64encode(png).decode("ascii")}).encode("ascii")
+            mime = "application/json; charset=utf-8"
+        else:
+            mime = "image/png"
+        self.reply_headers(200, mime, len(png))
+        self.end_headers()
+        self.wfile.write(png)
+
     def dispatch(self, query, match):
         method, path = self.command, self.url.path
         store, manager = self.app.store, self.app.manager
@@ -379,7 +412,18 @@ class Handler(BaseHTTPRequestHandler):
             with store.changed:
                 return 200, {"ok": True, "service": "orch-gateway", "version": VERSION,
                              "pid": os.getpid(), "active_sessions": len(manager.turns),
-                             "host_id": self.app.host_id, "epoch": self.app.epoch}
+                             "host_id": self.app.host_id, "epoch": self.app.epoch,
+                             "design_mode": manager.design.available}
+        if path.startswith("/api/design/"):
+            if not self.local_design_client():
+                raise ApiError(403, "Design Mode доступен локально.")
+            if (method, path) == ("GET", "/api/design/status"):
+                return 200, manager.design.status()
+            if (method, path) == ("POST", "/api/design/start"):
+                return 200, manager.design.start(self.body())
+            if (method, path) == ("POST", "/api/design/stop"):
+                self.body()
+                return 200, manager.design.stop()
         if path == "/api/models" and method == "GET":
             return 200, {"models": self.app.catalog.models(), "auto_routing": True}
         if path == "/api/route" and method == "POST":
@@ -536,6 +580,10 @@ class Handler(BaseHTTPRequestHandler):
         after = integer(cursor, 2**63 - 1) if cursor is not None else 0
         store, manager = self.app.store, self.app.manager
         global_stream = session_id == GLOBAL_STREAM
+        # The local VS Code client requests SSE explicitly. The Pult relay uses
+        # the general global stream and does not forward the browser's Accept.
+        design_stream = (self.local_design_client() and self.headers.get("Accept") == "text/event-stream"
+                         and "ticket" not in query)
         snapshot = None
         with store.changed:
             manager.available()
@@ -576,6 +624,8 @@ class Handler(BaseHTTPRequestHandler):
                 next_keepalive = time.monotonic() + KEEPALIVE
             for event in events:
                 after = event["event_id"]
+                if event["type"] == "design_captured" and not design_stream:
+                    continue
                 safe = encode(self.app.redactor.value(event))
                 self.wfile.write(f"id: {after}\nevent: {event['type']}\ndata: {safe}\n\n".encode("utf-8"))
             self.wfile.flush()

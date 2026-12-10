@@ -1,8 +1,11 @@
 """Gateway contract tests over the real loopback HTTP server and fake CLIs."""
+import base64
 import concurrent.futures
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -39,6 +42,121 @@ CLAUDE_NATIVE = "native-claude"
 QWEN_NATIVE = "native-qwen"
 KIMI_NATIVE = "native-kimi"
 DROID_NATIVE = "native-droid"
+DESIGN_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jWZkAAAAASUVORK5CYII=")
+
+
+class MockChrome:
+    """Serve real WebSocket frames and allow the test to select what CDP evaluates."""
+
+    def __init__(self):
+        self.messages = []
+        self.clicks = threading.Event()
+        self.ready = threading.Event()
+        self.exited = threading.Event()
+        self.payload = None
+        self.profile = None
+        self.args = None
+        owner = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/json/list":
+                    data = b'[{"type":"page","url":"about:blank","id":"fake"}]'
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+                self.close_connection = True
+                self.connection.settimeout(4)
+                key = self.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+                self.send_response(101)
+                self.send_header("Upgrade", "websocket")
+                self.send_header("Connection", "Upgrade")
+                self.send_header("Sec-WebSocket-Accept", base64.b64encode(hashlib.sha1(key.encode()).digest()).decode())
+                self.end_headers()
+
+                def frame(opcode, data, final=True):
+                    n = len(data)
+                    length = bytes([n]) if n < 126 else b"\x7e" + n.to_bytes(2, "big")
+                    self.wfile.write(bytes([opcode | (128 if final else 0)]) + length + data)
+
+                def event(method, **params):
+                    frame(1, json.dumps({"method": method, "params": params}).encode())
+
+                while True:
+                    header = self.rfile.read(2)
+                    if not header:
+                        return
+                    flags, size = header
+                    assert size & 128, "Client frames must be masked"
+                    size ^= 128
+                    if size in (126, 127):
+                        size = int.from_bytes(self.rfile.read(2 if size == 126 else 8), "big")
+                    mask = self.rfile.read(4)
+                    data = bytes(byte ^ mask[i % 4] for i, byte in enumerate(self.rfile.read(size)))
+                    if flags & 15 == 10:
+                        assert data == b"probe"
+                        continue
+                    message = json.loads(data)
+                    owner.messages.append(message)
+                    method, params = message["method"], message["params"]
+                    result = {}
+                    if method == "Browser.close":
+                        owner.exited.set()
+                        return
+                    if method == "Page.getFrameTree":
+                        result = {"frameTree": {"frame": {"id": "root"}}}
+                    if method == "Page.navigate":
+                        event("Page.frameNavigated", frame={"id": "root", "url": params["url"]})
+                        event("Runtime.executionContextCreated",
+                              context={"id": 10, "name": "OrchestraDesign", "uniqueId": "isolated",
+                                       "auxData": {"frameId": "root"}})
+                        result = {"frameId": "root"}
+                    if method == "Runtime.evaluate" and "orchDesignRead" in params["expression"]:
+                        result = {"result": {"value": owner.payload}}
+                    if method == "Page.captureScreenshot":
+                        result = {"data": base64.b64encode(DESIGN_PNG).decode("ascii")}
+                    response = json.dumps({"id": message["id"], "result": result}).encode()
+                    if method == "Page.captureScreenshot":
+                        frame(1, response[:10], final=False)
+                        frame(9, b"probe")
+                        frame(0, response[10:])
+                    else:
+                        frame(1, response)
+                    if method == "Page.navigate":
+                        owner.ready.set()
+                        assert owner.clicks.wait(4)
+                        if owner.payload:
+                            event("Runtime.bindingCalled", name="orchDesignClick", payload="1", executionContextId=10)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05})
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_exc):
+        self.clicks.set()
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join()
+
+    def spawn(self, args, **kwargs):
+        self.args = args
+        self.profile = Path(next(arg.split("=", 1)[1] for arg in args if arg.startswith("--user-data-dir=")))
+        (self.profile / "DevToolsActivePort").write_text(
+            str(self.server.server_port) + "\n/devtools/browser/mock\n", encoding="ascii")
+        return Mock(poll=lambda: 0 if self.exited.is_set() else None,
+                    wait=lambda timeout: self.exited.wait(timeout), kill=self.exited.set)
 # Representative ACP permission payloads for structured and shell tools.
 AGY_MCP_TITLE = "MCP Tool bsl_find_definition"
 AGY_SHELL_COMMAND = (
@@ -414,6 +532,102 @@ def wait_for(condition, timeout=7):
 
 
 class GatewayTests(unittest.TestCase):
+    def test_design_origin_is_explicit_and_rejects_non_http_and_ambiguous_urls(self):
+        for url in ("file:///C:/tmp/a.html", "chrome://settings", "javascript:alert(1)",
+                    "http://localhost\\@example.test", "http://password@localhost"):
+            self.assertEqual(self.api("POST", "/api/design/start", {"url": url})[0], 400, url)
+        for url in ("http://localhost.example.test", "http://127.0.0.2", "https://localhost"):
+            self.assertEqual(self.api("POST", "/api/design/start", {"url": url})[0], 403, url)
+        self.assertEqual(self.api("POST", "/api/design/start", {"url": "http://[::1]",
+                                                              "viewport": {"width": True}})[0], 400)
+        self.assertEqual(self.api("GET", "/api/design/status", auth=False)[0], 401)
+        self.assertEqual(self.api("GET", "/api/design/status", headers={"X-Pult": "1"})[0], 403)
+
+    def test_design_cdp_capture_redaction_stream_png_and_profile_cleanup(self):
+        url = f"http://localhost:3100/view?token={ENV_SECRET}#private"
+        bbox = {"x": 12, "y": 24, "width": 40, "height": 20}
+        with MockChrome() as chrome, patch("gateway.design_mode.browser_binary", return_value=sys.executable), \
+                patch("gateway.design_mode.subprocess.Popen", side_effect=chrome.spawn):
+            chrome.payload = {"url": url, "viewport": {"width": 800, "height": 600, "dpr": 1},
+                              "selector": "#" + FILE_SECRET, "tag": "button", "classes": [FILE_SECRET],
+                              "test_id": ENV_SECRET, "component": "CouponButton", "text_snippet": "Открыть",
+                              "styles": {"font-family": REGEX_SECRET}, "bbox": bbox, "unsafe": False,
+                              "pixels": "Открыть", "value": "never copy form data"}
+            stream, response = self.conn("GET", "/api/events", headers={"Accept": "text/event-stream"})
+            with closing(stream), response:
+                snapshot = self.receive(response)
+                code, status, _ = self.api("POST", "/api/design/start",
+                                            {"url": url, "viewport": {"width": 800, "height": 600}})
+                self.assertEqual(code, 200, status)
+                self.assertTrue(status["running"])
+                self.assertEqual(status["url"], "http://localhost:3100/view")
+                self.assertEqual(status["origin"], "http://localhost:3100")
+                self.assertTrue(chrome.profile.is_dir())
+                self.assertIn("--remote-debugging-port=0", chrome.args)
+                self.assertIn("--remote-debugging-address=127.0.0.1", chrome.args)
+                chrome.clicks.set()
+                event = self.receive(response)
+                self.assertEqual(event["type"], "design_captured")
+            element = event["payload"]["element"]
+            self.assertEqual(element["schema"], "element/v1")
+            self.assertEqual(element["bbox"], bbox)
+            self.assertEqual(element["component"], "CouponButton")
+            self.assertIn("[REDACTED]", element["styles"]["font-family"])
+            self.assertIn("[REDACTED]", element["dom_snippet"])
+            for secret in (FILE_SECRET, ENV_SECRET, REGEX_SECRET, "never copy form data"):
+                self.assertNotIn(secret, json.dumps(element))
+            self.assertEqual(self.detail("/api/design/status")["last_capture"], element)
+            png_path = element["artifact_url"]
+            self.assertEqual(self.api("GET", png_path, auth=False)[0], 401)
+            conn, png = self.conn("GET", png_path)
+            with closing(conn), png:
+                self.assertEqual(png.getheader("Content-Type"), "image/png")
+                self.assertEqual(png.read(), DESIGN_PNG)
+            preview = self.api("GET", png_path, headers={"Accept": "application/json"})[1]
+            self.assertEqual(base64.b64decode(preview["base64"]), DESIGN_PNG)
+            read = next(msg for msg in chrome.messages if msg["method"] == "Runtime.evaluate")
+            self.assertEqual(read["params"]["uniqueContextId"], "isolated")
+            self.assertEqual(next(msg["params"]["executionContextName"] for msg in chrome.messages
+                                  if msg["method"] == "Runtime.addBinding"), "OrchestraDesign")
+            shot = next(msg for msg in chrome.messages if msg["method"] == "Page.captureScreenshot")
+            self.assertEqual(shot["params"]["clip"], {**bbox, "scale": 1})
+            # The remote relay uses the same authenticated stream without the local SSE Accept.
+            self.create()
+            relay, response = self.conn("GET", "/api/events",
+                                        headers={"Last-Event-ID": str(snapshot["event_id"])})
+            with closing(relay), response:
+                self.assertEqual(self.receive(response)["type"], "snapshot")
+                self.assertEqual(self.receive(response)["type"], "session_updated")
+            self.assertFalse(self.api("POST", "/api/design/stop")[1]["running"])
+            self.assertFalse(chrome.profile.exists())
+
+    def test_design_shutdown_cleans_profile_and_private_capture_has_no_png(self):
+        url = "https://design.example.test:444/page"
+        self.env["ORCH_DESIGN_ALLOWED_ORIGINS"] = "https://design.example.test:444"
+        with MockChrome() as chrome, patch("gateway.design_mode.browser_binary", return_value=sys.executable), \
+                patch("gateway.design_mode.subprocess.Popen", side_effect=chrome.spawn):
+            chrome.payload = {"url": url, "viewport": {"width": 800, "height": 600, "dpr": 1},
+                              "selector": "#panel", "tag": "div", "classes": [], "test_id": "",
+                              "text_snippet": f"Key {REGEX_SECRET}", "styles": {}, "unsafe": True,
+                              "pixels": REGEX_SECRET, "bbox": {"x": 0, "y": 0, "width": 100, "height": 40}}
+            app = self.server.app
+            design = app.manager.design
+            design.extra = {"https://design.example.test:444"}
+            for tag in ("input", "textarea", "select", "iframe"):
+                with self.assertRaises(ValueError):
+                    design.element({**chrome.payload, "tag": tag})
+            conn, response = self.conn("GET", "/api/events", headers={"Accept": "text/event-stream"})
+            with closing(conn), response:
+                self.receive(response)
+                self.assertEqual(self.api("POST", "/api/design/start", {"url": url})[0], 200)
+                chrome.clicks.set()
+                element = self.receive(response)["payload"]["element"]
+                self.assertIsNone(element["artifact_id"])
+                self.assertEqual(element["text_snippet"], "Key [REDACTED]")
+                self.assertFalse(any(msg["method"] == "Page.captureScreenshot" for msg in chrome.messages))
+            self.stop_server()
+            self.assertFalse(chrome.profile.exists())
+
     def test_final_messages_normalize_unconfirmed_tool_outcomes(self):
         from gateway.process import ClientError
 

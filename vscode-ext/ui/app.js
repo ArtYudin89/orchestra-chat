@@ -161,6 +161,8 @@
   const byId = (id) => document.getElementById(id);
   const shell = byId("shell");
   const webMode = bridge.kind === "web";
+  const designEnabled = bridge.kind === "vscode";
+  const design = { running: false, busy: false, capture: null, next: null, seen: "" };
   const webDrafts = new Map();
   const splitToggle = byId("btn-split-view");
   const secondaryPane = byId("secondary-pane");
@@ -1686,6 +1688,142 @@
     });
   }
 
+  function designNotice(text) {
+    const status = byId("design-status");
+    status.textContent = text;
+    status.hidden = !text;
+  }
+
+  function showDesignPanel(open) {
+    byId("design-panel").hidden = !open;
+    byId("btn-design").setAttribute("aria-expanded", String(open));
+  }
+
+  function designControls() {
+    byId("btn-design-start").disabled = design.busy;
+    byId("btn-design-stop").disabled = design.busy || !design.running;
+  }
+
+  async function designRequest(action) {
+    if (design.busy) return;
+    const input = byId("design-url");
+    if (action === "start" && !input.value.trim()) {
+      designNotice("Введите URL страницы.");
+      input.focus();
+      return;
+    }
+    design.busy = true;
+    designControls();
+    try {
+      const result = await bridge.request(action === "status" ? "GET" : "POST", "/api/design/" + action,
+        action === "start" ? { url: input.value.trim() } : undefined);
+      design.running = Boolean(result.running);
+      if (result.url && (action === "start" || !input.value)) input.value = result.url;
+      designNotice(design.running ? "Выберите элемент в окне Chrome." : "");
+      if (action === "status" && result.last_capture) receiveDesignCapture(result.last_capture);
+    } catch (err) {
+      designNotice(err.message);
+    } finally {
+      design.busy = false;
+      designControls();
+    }
+  }
+
+  function receiveDesignCapture(element) {
+    if (!designEnabled || element?.schema !== "element/v1") return;
+    const signature = element.capture_id || element.artifact_id || JSON.stringify(element);
+    if (design.seen === signature) return;
+    design.seen = signature;
+    if (design.capture) {
+      design.next = element;
+      return;
+    }
+    previewDesignCapture(element);
+  }
+
+  async function previewDesignCapture(element) {
+    const capture = { element, key: genUuid(), base64: "", attachment: null };
+    design.capture = capture;
+    showDesignPanel(true);
+    byId("design-preview").hidden = false;
+    byId("design-selector").textContent = element.selector || "";
+    byId("design-capture-url").textContent = element.url || "";
+    byId("design-comment").value = "";
+    const imageHost = byId("design-image");
+    imageHost.hidden = true;
+    imageHost.replaceChildren();
+    const send = byId("btn-design-send");
+    send.disabled = true;
+    const id = element.artifact_id;
+    try {
+      if (!id) {
+        designNotice("Снимок скрыт. Можно отправить описание элемента.");
+        send.disabled = false;
+        return;
+      }
+      if (!/^d_[a-f0-9]{32}$/.test(id)) throw new Error("Некорректный идентификатор снимка.");
+      const preview = await bridge.request("GET", "/api/design/artifacts/" + id);
+      if (capture !== design.capture) return;
+      if (preview.mime !== "image/png" || typeof preview.base64 !== "string"
+          || !preview.base64.startsWith("iVBORw0KGgo") || !/^[A-Za-z0-9+/]+={0,2}$/.test(preview.base64)) {
+        throw new Error("Шлюз не вернул снимок PNG.");
+      }
+      capture.base64 = preview.base64;
+      const image = document.createElement("img");
+      image.alt = "Снимок выбранного элемента";
+      image.src = "data:image/png;base64," + preview.base64;
+      imageHost.replaceChildren(image);
+      imageHost.hidden = false;
+      send.disabled = false;
+      designNotice("");
+    } catch (err) {
+      if (capture === design.capture) designNotice(err.message);
+    }
+  }
+
+  function dismissDesignCapture() {
+    design.capture = null;
+    byId("design-preview").hidden = true;
+    byId("design-image").replaceChildren();
+    designNotice("");
+    if (design.next) {
+      const next = design.next;
+      design.next = null;
+      previewDesignCapture(next);
+    }
+  }
+
+  async function sendDesignCapture() {
+    const capture = design.capture;
+    const send = byId("btn-design-send");
+    if (!capture || send.disabled) return;
+    const token = state.openToken;
+    const comment = byId("design-comment").value.trim();
+    send.disabled = byId("btn-design-dismiss").disabled = true;
+    try {
+      if (capture.base64 && !capture.attachment) {
+        const saved = await bridge.savePastedImage({ mime: "image/png", base64: capture.base64, name: "design-element.png" });
+        const { previewDataUrl, ...attachment } = saved;
+        capture.attachment = { type: "image", ...attachment };
+      }
+      if (token !== state.openToken) {
+        designNotice("Чат сменился. Проверьте, куда отправляете захват.");
+        return;
+      }
+      const text = [comment, "Захват Design Mode (element/v1)", JSON.stringify(capture.element, null, 2)]
+        .filter(Boolean).join("\n\n");
+      const sent = await sendMessage(false, null, state, { text, key: capture.key,
+        attachments: capture.attachment ? [capture.attachment] : [] });
+      if (sent) dismissDesignCapture();
+      else if (!el.banner.textContent) designNotice("Откройте доступный чат для отправки.");
+    } catch (err) {
+      designNotice(err.message);
+    } finally {
+      byId("btn-design-dismiss").disabled = false;
+      if (capture === design.capture) send.disabled = false;
+    }
+  }
+
   function handleGlobalEvent(event) {
     const p = event.payload || {};
     if (event.type === "snapshot") {
@@ -1715,6 +1853,10 @@
     // The snapshot already includes replayed changes up to its watermark.
     if (!state.globalSessions || (event.event_id != null && event.event_id <= state.globalAfter)) return;
     if (event.event_id != null) state.globalAfter = event.event_id;
+    if (event.type === "design_captured") {
+      receiveDesignCapture(p.element);
+      return;
+    }
     if (event.type === "permission_request") {
       notifyPermission(p);
       return;
@@ -2733,21 +2875,21 @@
     chat.view.inputText.style.height = Math.max(54, Math.min(220, chat.view.inputText.scrollHeight)) + "px";
   }
 
-  async function sendMessage(immediate = false, retry = null, chat = state) {
+  async function sendMessage(immediate = false, retry = null, chat = state, prepared = null) {
     const token = chat.openToken;
     if (chat.openingId || chat.sendingToken === token) return;
     let session = chat.activeSession;
     if (session?.deleted_at || worktreeRemoved(session)) return;
     if (chat === secondary && !session) return;
     const busy = isSessionBusy(chat);
-    const text = retry ? retry.text || "" : chat.view.inputText.value.trim();
-    const draftAttachments = retry ? retry.attachments || [] : chat.attachments.slice();
+    const text = prepared ? prepared.text : retry ? retry.text || "" : chat.view.inputText.value.trim();
+    const draftAttachments = prepared ? prepared.attachments : retry ? retry.attachments || [] : chat.attachments.slice();
     if ((!text && !draftAttachments.length) || (chat.previewHistory && !chat.activeSession)) return;
     if (chat.activeSession && state.savingSettings.has(chat.activeSession.id)) return;
     showBanner("", false, chat);
     if (retry) chat.retrying = true;
-    else if (!chat.pendingDraftKey) chat.pendingDraftKey = genUuid();
-    const idempotencyKey = retry ? genUuid() : chat.pendingDraftKey;
+    else if (!prepared && !chat.pendingDraftKey) chat.pendingDraftKey = genUuid();
+    const idempotencyKey = prepared ? prepared.key : retry ? genUuid() : chat.pendingDraftKey;
     const attachments = draftAttachments.map(({ previewDataUrl, ...item }) => item);
     chat.sendingToken = token;
     chat.view.btnSend.disabled = true;
@@ -2814,9 +2956,9 @@
         attachments,
         delivery: immediate ? "immediate" : (busy ? "queue" : "default"),
       });
-      if (token !== chat.openToken) return;
+      if (token !== chat.openToken) return true;
 
-      if (!retry) {
+      if (!retry && !prepared) {
         if (chat.pendingDraftKey === idempotencyKey) chat.pendingDraftKey = "";
         chat.attachments = chat.attachments.filter((item) => !draftAttachments.includes(item));
         renderAttachments(chat);
@@ -2838,6 +2980,7 @@
         appendMessage(message, chat);
       }
       refreshChatControls(chat);
+      return true;
     } catch (err) {
       if (token !== chat.openToken) return;
       refreshChatControls(chat);
@@ -3466,6 +3609,25 @@
       }
     });
     el.btnSend.addEventListener("click", () => sendMessage());
+    byId("btn-design").hidden = true;
+    if (designEnabled) {
+      showDesignPanel(false);
+      byId("btn-design").addEventListener("click", () => {
+        const open = byId("design-panel").hidden;
+        showDesignPanel(open);
+        if (open) return designRequest("status");
+      });
+      byId("btn-design-start").addEventListener("click", () => designRequest("start"));
+      byId("btn-design-stop").addEventListener("click", () => designRequest("stop"));
+      byId("btn-design-dismiss").addEventListener("click", dismissDesignCapture);
+      byId("btn-design-send").addEventListener("click", sendDesignCapture);
+      byId("design-url").addEventListener("keydown", (event) => {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          designRequest("start");
+        }
+      });
+    }
     el.btnNow.addEventListener("click", () => sendMessage(true));
     el.btnStop.addEventListener("click", () => interruptTurn());
     el.inputText.addEventListener("input", () => {
@@ -3558,8 +3720,9 @@
         byId("web-host-label").hidden = !hosts.length;
         if (!cfg?.basePath) throw new Error("В Пульте нет настроенных хостов чата.");
       }
-      await bridge.request("GET", "/api/health");
+      const health = await bridge.request("GET", "/api/health");
       if (boot !== state.bootstrapToken) return;
+      byId("btn-design").hidden = !designEnabled || !health?.design_mode;
       setConnDot("ok", "Локальный шлюз доступен");
       showHostStatus();
       showBanner("", false);

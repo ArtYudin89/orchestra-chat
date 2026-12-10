@@ -273,6 +273,7 @@ class Manager:
         self.autosleep_worker = None
         self.autosleep_sec = autosleep_sec
         self.worktree_root = worktree_root
+        self.design = None
         if autosleep_sec:
             self.autosleep_worker = threading.Thread(target=self.autosleep, name="gateway-autosleep", daemon=True)
             self.autosleep_worker.start()
@@ -1260,6 +1261,13 @@ class Manager:
             with self.store.changed:
                 self.deleting.remove(session_id)
 
+    def design_captured(self, element):
+        with self.store.changed:
+            if not self.closed:
+                with self.store.transaction():
+                    self.store.global_event("design_captured",
+                                            {"element": element, "artifact_id": element["artifact_id"]})
+
     def stop(self):
         self.autosleep_stop.set()
         self.history.close()
@@ -1271,6 +1279,8 @@ class Manager:
             self.store.changed.notify_all()
             waiters = list(self.waiters)
         self.wake_reroutes()
+        if self.design:
+            self.design.stop(close=True)
         if self.autosleep_worker:
             self.autosleep_worker.join()
         for turn in turns:
