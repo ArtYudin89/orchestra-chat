@@ -25,10 +25,11 @@ from gateway import standalone, worktree
 from gateway.acp_client import AcpClient, PERMISSION_TIMEOUT_ENV, permission_timeout, read_only_mcp
 from gateway.catalog import Catalog, load_peer
 from gateway.history import History, peer_prompt
+from gateway.hosts import load_hosts, quotas_by_pool
 from gateway.locks import ProviderBusy, ProviderLocks, clean_droid_settings, kimi_busy, pid_alive
 from gateway.peer_tree import Candidate, PeerTree, infer_peer_parent
 from gateway.redact import Redactor
-from gateway.server import GatewayServer, Tickets, read_or_create_token
+from gateway.server import Gateway, GatewayServer, Tickets, read_or_create_token
 from gateway.store import ApiError, Store
 
 
@@ -1953,7 +1954,171 @@ class GatewayTests(unittest.TestCase):
             http.client.HTTPConnection("127.0.0.1", port, timeout=.5).connect()
         self.start_server()
         self.assertEqual(self.token, token)
-        self.assertEqual(self.detail(route), previous)
+        current = self.detail(route)
+        self.assertNotEqual(current.pop("epoch"), previous.pop("epoch"))
+        self.assertEqual(current, previous)
+
+    def test_multihost_sessions_sse_epoch_and_offline(self):
+        remote_dir, locks = self.root / "remote-state", self.root / "remote-locks"
+        env = {**self.env, "ORCH_HOST_ID": "remote", "ORCH_REMOTE_HOSTS": "{}"}
+        env.pop("ORCH_REMOTE_HOSTS_FILE", None)
+        options = {"local": self.local, "home": self.root, "environ": env,
+                   "command": self.command, "quota_factory": self.quota_factory}
+        with patch("gateway.server.clean_droid_settings"):
+            remote = GatewayServer(0, remote_dir, locks, **options)
+        remote_thread = threading.Thread(target=remote.serve_forever, kwargs={"poll_interval": .05})
+        remote_thread.start()
+
+        def stop_remote():
+            if remote_thread.is_alive():
+                remote.shutdown()
+                remote.server_close()
+                remote_thread.join(3)
+                self.assertFalse(remote_thread.is_alive())
+
+        self.addCleanup(stop_remote)
+        port = remote.server_address[1]
+        secret = remote.app.token
+        # The transport port may differ from the Host expected behind the SSH forward.
+        forwarded_port = 47452 if port != 47452 else 47453
+        remote.hosts = {f"127.0.0.1:{forwarded_port}"}
+        entries = {"remote": {"url": f"http://127.0.0.1:{port}", "token_file": "../remote-state/orch-gateway.token",
+                              "label": "Remote " + secret, "ssh_target": "runner@example.test",
+                              "remote_port": forwarded_port}}
+        self.stop_server()
+        self.env.pop("ORCH_REMOTE_HOSTS", None)
+        self.env.pop("ORCH_REMOTE_HOSTS_FILE", None)
+        (self.data_dir / "hosts.json").write_text(json.dumps(entries), encoding="utf-8")
+        self.start_server()
+
+        status, data, _ = self.api("GET", "/api/hosts")
+        self.assertEqual(status, 200, data)
+        local, upstream = data["hosts"]
+        self.assertTrue(local["local"])
+        self.assertFalse(upstream["local"])
+        self.assertEqual([row["host_id"] for row in (local, upstream)], ["local", "remote"])
+        self.assertTrue(local["online"] and upstream["online"])
+        self.assertNotEqual(local["epoch"], upstream["epoch"])
+        self.assertNotIn(secret, json.dumps(data))
+        expected_cmd = (f"ssh -N -L 127.0.0.1:{port}:127.0.0.1:{forwarded_port} "
+                        "-o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 runner@example.test")
+        self.assertEqual(upstream["ssh_command"], expected_cmd)
+        self.assertEqual(self.api("GET", "/api/hosts", auth=False)[0], 401)
+
+        cli_args = [sys.executable, "-X", "utf8", "-m", "gateway", "hosts"]
+        command = subprocess.check_output(cli_args + ["tunnel-cmd", "remote", "--data-dir", str(self.data_dir)],
+                                          cwd=ROOT, env=self.env, encoding="utf-8").strip()
+        self.assertEqual(command, expected_cmd)
+        rows = subprocess.check_output(cli_args + ["status", "--data-dir", str(self.data_dir), "--port", str(self.port)],
+                                       cwd=ROOT, env=self.env, encoding="utf-8")
+        self.assertNotIn(secret, rows)
+        self.assertEqual(json.loads(rows)["hosts"], [{**row, "status": "online"} for row in data["hosts"]])
+
+        prefix = "/api/hosts/remote"
+        for route in ("/api/hosts", "/api/hosts/local/api/health", "/api/design/status",
+                      "/api/%2e%2e/health", "/api/history/codex/.."):
+            with self.subTest(route=route):
+                self.assertEqual(self.api("GET", prefix + route)[0], 404)
+        self.assertEqual(self.api("GET", prefix + "/api/health?token=x")[0], 403)
+        self.assertEqual(self.api("GET", prefix + "/api/health", auth=False)[0], 401)
+
+        code, created, _ = self.api("POST", prefix + "/api/sessions",
+                                    {"provider": "codex", "mode": "default", "cwd": str(self.work)})
+        self.assertEqual(code, 201, created)
+        sid = created["session"]["id"]
+        route = prefix + "/api/sessions/" + sid
+        stream = prefix + "/api/events"
+        self.assertEqual(self.detail("/api/sessions")["sessions"], [])
+        conn, response = self.conn("GET", stream)
+        with closing(conn), response:
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.getheader("X-Accel-Buffering"), "no")
+            old = self.receive(response)
+            self.assertEqual((old["type"], old["host_id"], old["epoch"]), ("snapshot", "remote", upstream["epoch"]))
+            self.assertEqual([s["id"] for s in old["payload"]["sessions"]], [sid])
+            self.assertEqual(self.detail("/api/hosts")["hosts"][1]["attention_count"], 0)
+            self.assertEqual(self.send(route, "hello remote " + secret)[0], 202)
+            self.assertEqual(self.receive(response)["event_id"], old["event_id"] + 1)
+
+        detail = self.status(route, "idle")
+        events = self.events(route)
+        self.assertEqual(self.events(route, after=events[0]["event_id"], header=True), events[1:])
+        self.assertTrue(any(event["type"] == "turn_done" for event in events))
+        self.assertTrue(all((ev["host_id"], ev["epoch"]) == ("remote", upstream["epoch"]) for ev in events))
+        self.assertNotIn(secret, json.dumps([detail, events]))
+        self.assertEqual(self.detail("/api/hosts")["hosts"][1]["attention_count"], 1)
+        quotas = self.detail("/api/hosts/quotas")
+        self.assertTrue(all(row["online"] for row in quotas["hosts"]))
+        codex = next(pool for pool in quotas["pools"] if pool["subscription_pool_ref"] == "codex")
+        self.assertEqual([row["host_id"] for row in codex["readings"]], ["local", "remote"])
+
+        # Restart the gateway behind the same TCP endpoint, retaining its SQLite data and token.
+        remote.app.stop()
+        remote.app.close()
+        with patch("gateway.server.clean_droid_settings"):
+            remote.app = Gateway(remote_dir, locks, **options)
+        self.assertNotEqual(remote.app.epoch, upstream["epoch"])
+        route_headers = {"Last-Event-ID": str(events[-1]["event_id"]), "X-Expected-Epoch": upstream["epoch"]}
+        conn, response = self.conn("GET", route + "/stream", headers=route_headers)
+        with closing(conn), response:
+            snapshot = self.receive(response)
+            self.assertEqual(snapshot["type"], "snapshot")
+            self.assertEqual(snapshot["epoch"], remote.app.epoch)
+            self.assertEqual(snapshot["payload"]["session"]["id"], sid)
+            self.assertEqual(self.send(route, "after restart", "remote-restart")[0], 202)
+            self.assertGreater(self.receive(response)["event_id"], snapshot["event_id"])
+
+        conn, response = self.conn("GET", stream, headers={
+            "Last-Event-ID": str(old["event_id"]), "X-Expected-Epoch": upstream["epoch"]})
+        with closing(conn), response:
+            snapshot = self.receive(response)
+            self.assertEqual((snapshot["type"], snapshot["epoch"]), ("snapshot", remote.app.epoch))
+            self.assertEqual(snapshot["event_id"], snapshot["payload"]["through_event_id"])
+            self.assertEqual([s["id"] for s in snapshot["payload"]["sessions"]], [sid])
+        self.status(route, "idle")
+        stop_remote()
+        for path in (route, stream):
+            status, data, _ = self.api("GET", path)
+            self.assertEqual((status, data), (503, {"error": "Удалённый хост недоступен."}))
+        self.assertFalse(self.detail("/api/hosts")["hosts"][1]["online"])
+        self.assertEqual(self.detail("/api/hosts/quotas")["hosts"][1],
+                         {"host_id": "remote", "online": False, "stale": True, "updated_at": None})
+        self.assertEqual(self.detail("/api/health")["epoch"], local["epoch"])
+        self.assertTrue(self.create().startswith("/api/sessions/"))
+
+    def test_remote_config_rejects_unsafe_hosts_and_shell_arguments(self):
+        good = {"url": "http://[::1]:47452", "token": "fixture-remote-secret", "label": "Remote",
+                "ssh_target": "runner@example.test", "remote_port": 47452}
+        for ident, options in [
+            *[("r", {"url": url}) for url in ("http://example.test", "http://127.0.0.2", "http://127.1",
+                                              "http://localhost", "http://127.0.0.1@other.test",
+                                              "http://127.0.0.1:1234/a", "http://127.0.0.1:0")],
+            ("local", {}), ("this_gateway", {}), ("../remote", {}),
+            ("r", {"ssh_target": "-oProxyCommand=bad"}), ("r", {"ssh_target": "host&bad"}),
+            ("r", {"token": "private\r\nInjected: header"}),
+        ]:
+            with self.subTest(host=ident, fields=list(options)):
+                with self.assertRaisesRegex(RuntimeError, "ORCH_REMOTE_HOSTS"):
+                    load_hosts(self.data_dir, {"ORCH_REMOTE_HOSTS": json.dumps({ident: {**good, **options}})},
+                               "this_gateway")
+        host = load_hosts(self.data_dir, {"ORCH_REMOTE_HOSTS": json.dumps({"r": good})}, "local")["r"]
+        self.assertNotIn(good["token"], repr(host))
+        self.assertIn("-L [::1]:47452:127.0.0.1:47452 ", host.tunnel_command())
+
+    def test_quota_pool_grouping_and_freshness(self):
+        recent = datetime.now(timezone.utc)
+        codex = {"provider": "codex", "windows": [{"id": "weekly", "subscription_pool_ref": "shared",
+                                                   "remaining_pct": 30}]}
+        result = quotas_by_pool([
+            ("local", {"updated_at": recent.isoformat(), "providers": [codex]}),
+            ("remote", {"updated_at": (recent - timedelta(hours=2)).isoformat(),
+                        "providers": [{**codex, "provider": "codex-other"}]}),
+            ("offline", None),
+        ])
+        pool, = result["pools"]
+        self.assertEqual(pool["subscription_pool_ref"], "shared")
+        self.assertEqual([reading["stale"] for reading in pool["readings"]], [False, True])
+        self.assertEqual([row["stale"] for row in result["hosts"]], [False, True, True])
 
     def test_sleep_conflicts_close_and_resume_acp(self):
         route = self.create("antigravity", effort="low")

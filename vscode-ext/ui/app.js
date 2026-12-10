@@ -110,6 +110,10 @@
     globalSessions: null,
     unsubscribeGlobal: null,
     globalAfter: 0,
+    globalEpoch: "",
+    hosts: [],
+    host: null,
+    hostTimer: null,
     archiveRows: new Map(),
     folderRead: null,
     archiveCounts: new Map(),
@@ -161,7 +165,8 @@
   const byId = (id) => document.getElementById(id);
   const shell = byId("shell");
   const webMode = bridge.kind === "web";
-  const designEnabled = bridge.kind === "vscode";
+  const remoteInVsCode = () => bridge.kind === "vscode" && state.host?.local === false;
+  const designEnabled = () => bridge.kind === "vscode" && !remoteInVsCode();
   const design = { running: false, busy: false, capture: null, next: null, seen: "" };
   const webDrafts = new Map();
   const splitToggle = byId("btn-split-view");
@@ -243,7 +248,7 @@
   }
 
   function showHostStatus(message = "", reconnect = false) {
-    if (!webMode) return;
+    if (!webMode && !state.hosts.length) return;
     const status = byId("web-host-status");
     status.textContent = message;
     status.hidden = !message;
@@ -258,19 +263,24 @@
     if (webMode) shell.classList.toggle("web-show-chat", open);
   }
 
+  function hostKey(id, host = state.host) {
+    return `${host?.host_id || ""}:${id}`;
+  }
+
   function webDraftId(chat) {
-    return selectedId(chat) || (chat.previewHistory ? `history:${chat.previewHistory.native_id}` : "new");
+    return hostKey(selectedId(chat) || (chat.previewHistory ?
+      `history:${chat.previewHistory.provider}:${chat.previewHistory.native_id}` : "new"));
   }
 
   function saveWebDraft(chat) {
-    if (!webMode) return;
+    if (!webMode && !state.host) return;
     const value = draft(chat);
     if (value.text || value.attachments.length) webDrafts.set(webDraftId(chat), value);
     else webDrafts.delete(webDraftId(chat));
   }
 
   function restoreWebDraft(chat) {
-    if (!webMode) return;
+    if (!webMode && !state.host) return;
     const id = webDraftId(chat);
     restoreDraft(chat, webDrafts.get(id) || { text: "", attachments: [], key: "" });
     webDrafts.delete(id);
@@ -342,7 +352,7 @@
     if (state.retryButton) state.retryButton.hidden = !canRetry() || state.messages.at(-1)?.role !== "system";
     const bannerRetry = el.banner.querySelector?.(".retry-btn");
     if (bannerRetry) bannerRetry.hidden = !canRetry();
-    const saving = state.activeSession && state.savingSettings.has(state.activeSession.id);
+    const saving = state.activeSession && state.savingSettings.has(hostKey(state.activeSession.id));
     const inPreview = Boolean(state.previewHistory && !state.activeSession);
     el.btnStop.hidden = !busy;
     el.btnSend.disabled = deleted || copyRemoved || inPreview || Boolean(saving) || Boolean(state.openingId);
@@ -870,10 +880,11 @@
   }
 
   async function patchMetadata(id, fields, { sleep = false, quiet = false } = {}) {
+    const host = state.host;
     try {
       const { session } = await bridge.request(sleep ? "POST" : "PATCH",
         `/api/sessions/${encodeURIComponent(id)}${sleep ? "/sleep" : ""}`, fields);
-      if (!session) return;
+      if (!session || host !== state.host) return;
       // Only display values returned by the gateway's redactor.
       for (const row of [state.activeSession, secondary.activeSession, state.sessions.find((s) => s.id === id),
         state.globalSessions?.get(id), state.archiveRows.get(id)]) {
@@ -885,7 +896,7 @@
       renderSessionList();
       updateControls();
     } catch (err) {
-      if (!quiet) showBanner(`${sleep ? "Не удалось усыпить чат" : "Не удалось изменить чат"}: ${err.message}`, true);
+      if (!quiet && host === state.host) showBanner(`${sleep ? "Не удалось усыпить чат" : "Не удалось изменить чат"}: ${err.message}`, true);
     }
   }
 
@@ -1399,6 +1410,11 @@
 
   function handleStreamEvent(ev, chat = state) {
     if (!ev || typeof ev !== "object") return;
+    if (ev.type === "snapshot" && chat.activeSession && ev.payload?.session?.id === chat.activeSession.id) {
+      openSession(chat.activeSession.id, chat, { ...ev.payload, epoch: ev.epoch });
+      return;
+    }
+    chat.streamEpoch = ev.epoch || chat.streamEpoch;
     if (typeof ev.event_id === "number") {
       if (ev.event_id <= chat.lastEventId) return;
       chat.lastEventId = ev.event_id;
@@ -1572,16 +1588,21 @@
         if (status === "connected") {
           setConnDot("ok", "Поток шлюза подключён");
           showSessionBanner(chat);
-        } else if (status === "reconnecting") {
+        } else if (status === "epoch_changed") {
+          openSession(sessionId, chat);
+        } else if (status === "reconnecting" || status === "unavailable") {
           setConnDot("warn", `Переподключение: ${detail}`);
           showBanner(`Связь со шлюзом прервалась, переподключаюсь… (${detail})`, false, chat);
         }
-      }
+      },
+      chat.streamEpoch || state.globalEpoch
     );
   }
 
   async function loadModels() {
+    const boot = state.bootstrapToken;
     const res = await bridge.request("GET", "/api/models");
+    if (boot !== state.bootstrapToken) return;
     state.models = Array.isArray(res && res.models) ? res.models : [];
     state.autoRouting = Boolean(res && res.auto_routing);
     renderModels();
@@ -1596,16 +1617,19 @@
 
   async function loadQuotas(manual = false) {
     if (state.quotaLoading || !state.quotaVisible || document.visibilityState === "hidden") return;
+    const boot = state.bootstrapToken;
     state.quotaLoading = true;
     scheduleQuotas();
     el.btnRefreshQuotas.disabled = true;
     let retry = false;
     try {
       const options = { timeoutMs: 20000 };
-      state.quotas = manual
+      const quotas = manual
         ? await bridge.request("POST", "/api/quotas/refresh", {}, options)
         : await bridge.request("GET", "/api/quotas", undefined, options);
+      if (boot === state.bootstrapToken) state.quotas = quotas;
     } catch (err) {
+      if (boot !== state.bootstrapToken) return;
       if (manual && err.status === 429) {
         const data = err.data;
         if (data && Array.isArray(data.providers)) state.quotas = data;
@@ -1619,14 +1643,16 @@
         if (manual) showBanner(err.message, false);
       }
     } finally {
-      state.quotaLoading = false;
-      const quota = state.quotas || {};
-      const interval = Number(quota.auto_seconds) || 300;
-      const delay = quota.collecting ? 6 : retry ? 30
-        : Math.max(1, Math.min(interval, quota.auto_after ?? interval));
-      state.quotaNextAt = Date.now() + delay * 1000;
-      renderQuotas();
-      scheduleQuotas();
+      if (boot === state.bootstrapToken) {
+        state.quotaLoading = false;
+        const quota = state.quotas || {};
+        const interval = Number(quota.auto_seconds) || 300;
+        const delay = quota.collecting ? 6 : retry ? 30
+          : Math.max(1, Math.min(interval, quota.auto_after ?? interval));
+        state.quotaNextAt = Date.now() + delay * 1000;
+        renderQuotas();
+        scheduleQuotas();
+      }
     }
   }
 
@@ -1674,9 +1700,15 @@
       (left.updated_at || "").localeCompare(right.updated_at || "");
   }
 
-  function subscribeSessionList() {
+  function subscribeSessionList(recoverBootstrap = false) {
+    const boot = state.bootstrapToken;
     state.unsubscribeGlobal?.();
-    state.unsubscribeGlobal = bridge.subscribeGlobalEvents?.(handleGlobalEvent, (status, detail) => {
+    state.unsubscribeGlobal = bridge.subscribeGlobalEvents?.((event) => {
+      if (boot !== state.bootstrapToken) return;
+      handleGlobalEvent(event);
+      if (recoverBootstrap && event.type === "snapshot") bootstrap();
+    }, (status, detail) => {
+      if (boot !== state.bootstrapToken) return;
       if (["reconnecting", "unavailable"].includes(status)) {
         setConnDot("warn", detail || "Переподключаюсь к шлюзу…");
         showHostStatus(status === "unavailable" ? "Шлюз хоста недоступен." : "Связь с хостом прервана. Переподключаюсь…");
@@ -1685,7 +1717,7 @@
         setConnDot("ok", "Поток шлюза подключён");
         showHostStatus();
       }
-    });
+    }, state.globalEpoch);
   }
 
   function designNotice(text) {
@@ -1705,7 +1737,8 @@
   }
 
   async function designRequest(action) {
-    if (design.busy) return;
+    if (!designEnabled() || design.busy) return;
+    const boot = state.bootstrapToken;
     const input = byId("design-url");
     if (action === "start" && !input.value.trim()) {
       designNotice("Введите URL страницы.");
@@ -1717,12 +1750,13 @@
     try {
       const result = await bridge.request(action === "status" ? "GET" : "POST", "/api/design/" + action,
         action === "start" ? { url: input.value.trim() } : undefined);
+      if (boot !== state.bootstrapToken) return;
       design.running = Boolean(result.running);
       if (result.url && (action === "start" || !input.value)) input.value = result.url;
       designNotice(design.running ? "Выберите элемент в окне Chrome." : "");
       if (action === "status" && result.last_capture) receiveDesignCapture(result.last_capture);
     } catch (err) {
-      designNotice(err.message);
+      if (boot === state.bootstrapToken) designNotice(err.message);
     } finally {
       design.busy = false;
       designControls();
@@ -1730,7 +1764,7 @@
   }
 
   function receiveDesignCapture(element) {
-    if (!designEnabled || element?.schema !== "element/v1") return;
+    if (!designEnabled() || element?.schema !== "element/v1") return;
     const signature = element.capture_id || element.artifact_id || JSON.stringify(element);
     if (design.seen === signature) return;
     design.seen = signature;
@@ -1826,7 +1860,15 @@
 
   function handleGlobalEvent(event) {
     const p = event.payload || {};
+    const epochChanged = state.globalEpoch && event.epoch && state.globalEpoch !== event.epoch;
+    if (epochChanged && event.type !== "snapshot") return;
+    state.globalEpoch = event.epoch || state.globalEpoch;
     if (event.type === "snapshot") {
+      if (epochChanged) {
+        ++state.listRequest;
+        state.folderRead = null;
+        state.sessionLinks.clear();
+      }
       state.globalAfter = p.through_event_id ?? event.event_id ?? 0;
       state.globalSessions = new Map((p.sessions || []).filter((s) => !s.archived && !s.deleted_at).map((s) => [s.id, s]));
       const active = state.globalSessions.get(state.activeSession?.id);
@@ -1846,6 +1888,11 @@
       state.archiveRows.clear();
       state.deletedRows.clear();
       syncGlobalList();
+      if (epochChanged) {
+        for (const chat of [state, secondary]) {
+          if (chat.activeSession && chat.streamEpoch !== event.epoch) openSession(chat.activeSession.id, chat);
+        }
+      }
       if (["archive", "deleted"].includes(state.listMode)) loadSessions().catch((err) => showBanner(err.message, true));
       for (const pending of p.pending_permissions || []) notifyPermission(pending);
       return;
@@ -2212,20 +2259,23 @@
   async function removeWorktree() {
     if (!removal || removal.busy) return;
     const run = removal;
+    const host = state.host;
     const button = byId("btn-worktree-confirm");
     run.busy = button.disabled = true;
     let active = false;
     try {
       const { session } = await bridge.request("POST", sessionPath(run.id) + "/worktree/remove", { force: run.force });
+      reviews.delete(hostKey(run.id, host));
+      if (host !== state.host) return;
       for (const row of [state.activeSession, secondary.activeSession, state.globalSessions?.get(run.id),
         state.archiveRows.get(run.id), state.deletedRows.get(run.id)]) {
         if (row?.id === run.id) Object.assign(row, session);
       }
-      reviews.delete(run.id);
       removeDialog.close();
       updateControls();
       await loadSessions();
     } catch (err) {
+      if (host !== state.host) return;
       const blockers = err.data?.blockers;
       byId("worktree-remove-status").textContent = blockers ?
         (blockers.active ? "Завершите ход, обработайте очередь и запросы разрешений, затем повторите удаление." :
@@ -2411,10 +2461,11 @@
   function openReview(chat) {
     const session = chat.activeSession;
     if (!session || worktreeRemoved(session)) return;
-    let review = reviews.get(session.id);
+    const key = hostKey(session.id);
+    let review = reviews.get(key);
     if (!review) {
       review = { id: session.id, notes: new Map(), previous: [], stale: true };
-      reviews.set(session.id, review);
+      reviews.set(key, review);
     }
     review.writable = !session.deleted_at;
     review.chat = chat;
@@ -2648,7 +2699,7 @@
     }
   }
 
-  async function openSession(sessionId, chat = state) {
+  async function openSession(sessionId, chat = state, snapshot = null) {
     if (chat === state) {
       showMobileChat(true);
       el.sidebar.classList.remove("drawer-open");
@@ -2668,7 +2719,7 @@
     refreshChatControls(chat);
     let res;
     try {
-      res = await bridge.request("GET", `/api/sessions/${encodeURIComponent(sessionId)}`);
+      res = snapshot || await bridge.request("GET", `/api/sessions/${encodeURIComponent(sessionId)}`);
     } catch (err) {
       if (token !== chat.openToken) return;
       saveWebDraft(chat);
@@ -2686,10 +2737,13 @@
     }
     chat.openingId = "";
     chat.activeSession = res.session;
+    chat.streamEpoch = res.epoch || state.globalEpoch;
     chat.renderedReplyEventId = res.session.last_reply_event_id || 0;
     chat.contextStats = res.context_stats || null;
     if (!chat.contextStats) updateContextStats(res.session, chat);
-    const latest = state.globalSessions?.get(sessionId) || state.archiveRows.get(sessionId) || state.deletedRows.get(sessionId);
+    const sameEpoch = !res.epoch || !state.globalEpoch || res.epoch === state.globalEpoch;
+    const latest = sameEpoch ? state.globalSessions?.get(sessionId) ||
+      state.archiveRows.get(sessionId) || state.deletedRows.get(sessionId) : null;
     if (latest && compareSessionVersion(latest, res.session) > 0) {
       Object.assign(chat.activeSession, latest);
       updateContextStats(latest, chat);
@@ -2778,15 +2832,17 @@
   }
 
   async function restoreSession(sessionId) {
+    const host = state.host;
     try {
       const { session } = await bridge.request("POST", `/api/sessions/${encodeURIComponent(sessionId)}/restore`, {});
+      if (host !== state.host) return;
       resetDelete();
       for (const chat of [state, secondary]) {
         if (chat.activeSession?.id === sessionId) Object.assign(chat.activeSession, session);
       }
       await Promise.all([loadSessions(), loadHistory()]);
     } catch (err) {
-      showBanner(`Не удалось восстановить чат: ${err.message}`, true);
+      if (host === state.host) showBanner(`Не удалось восстановить чат: ${err.message}`, true);
     }
   }
 
@@ -2877,6 +2933,7 @@
 
   async function sendMessage(immediate = false, retry = null, chat = state, prepared = null) {
     const token = chat.openToken;
+    const host = state.host;
     if (chat.openingId || chat.sendingToken === token) return;
     let session = chat.activeSession;
     if (session?.deleted_at || worktreeRemoved(session)) return;
@@ -2885,7 +2942,7 @@
     const text = prepared ? prepared.text : retry ? retry.text || "" : chat.view.inputText.value.trim();
     const draftAttachments = prepared ? prepared.attachments : retry ? retry.attachments || [] : chat.attachments.slice();
     if ((!text && !draftAttachments.length) || (chat.previewHistory && !chat.activeSession)) return;
-    if (chat.activeSession && state.savingSettings.has(chat.activeSession.id)) return;
+    if (chat.activeSession && state.savingSettings.has(hostKey(chat.activeSession.id))) return;
     showBanner("", false, chat);
     if (retry) chat.retrying = true;
     else if (!prepared && !chat.pendingDraftKey) chat.pendingDraftKey = genUuid();
@@ -2933,6 +2990,7 @@
           ...(state.taskDraft?.projectId && !state.projectCwd ? { project_id: state.taskDraft.projectId,
             cwd: state.taskDraft.cwd || undefined } : {}),
         });
+        if (host !== state.host) return;
         state.taskDraft = null;
         loadProjects();
         session = created.session;
@@ -3026,26 +3084,28 @@
   async function syncSessionSettings(fields = { model: el.selModel.value, effort: el.selEffort.value }) {
     if (!state.activeSession || isSessionBusy()) return;
     const sessionId = state.activeSession.id;
-    if (state.savingSettings.has(sessionId)) return;
-    state.savingSettings.add(sessionId);
+    const host = state.host;
+    const key = hostKey(sessionId, host);
+    if (state.savingSettings.has(key)) return;
+    state.savingSettings.add(key);
     updateControls();
     try {
       const res = await bridge.request("PATCH", `/api/sessions/${encodeURIComponent(sessionId)}`, fields);
-      if (state.activeSession?.id === sessionId && res && res.session) {
+      if (host === state.host && state.activeSession?.id === sessionId && res && res.session) {
         const { model, effort, mode } = res.session;
         Object.assign(state.activeSession, { model, effort, mode });
         renderModelAndEffortOptions();
         renderPermissionModes(mode);
       }
     } catch (err) {
-      if (state.activeSession?.id === sessionId) {
+      if (host === state.host && state.activeSession?.id === sessionId) {
         renderModelAndEffortOptions();
         renderPermissionModes(state.activeSession.mode);
         showBanner(`Не удалось обновить параметры: ${err.message}`, true);
       }
     } finally {
-      state.savingSettings.delete(sessionId);
-      updateControls();
+      state.savingSettings.delete(key);
+      if (host === state.host) updateControls();
     }
   }
 
@@ -3331,9 +3391,11 @@
         showMobileChat(false);
         el.sessionList.focus();
       });
-      byId("btn-host-retry").addEventListener("click", bootstrap);
-      byId("web-host").addEventListener("change", (event) => {
-        const target = event.currentTarget;
+    }
+    byId("btn-host-retry").addEventListener("click", () => bootstrap());
+    byId("web-host").addEventListener("change", (event) => {
+      const target = event.currentTarget;
+      if (webMode) {
         if ((draft(state).text.trim() || draft(secondary).text.trim() || webDrafts.size) &&
             !window.confirm("Переключить хост и закрыть черновики этого хоста?")) {
           target.value = target.dataset.selected;
@@ -3342,8 +3404,11 @@
         const url = new URL(window.location.href);
         url.searchParams.set("host", target.value);
         window.location.replace(url.href);
-      });
-    }
+      } else {
+        const host = state.hosts.find((item) => item.host_id === target.value);
+        if (host && host.host_id !== state.host?.host_id) return switchHost(host);
+      }
+    });
     const selectList = (mode) => {
       closeSessionMenu();
       state.listMode = mode;
@@ -3671,7 +3736,8 @@
         renderAttachments();
       } else if (eventName === "gateway_restarted") {
         bootstrap();
-      } else if (eventName === "open_session" && typeof payload?.sessionId === "string" && /^[\w-]{1,64}$/.test(payload.sessionId)) {
+      } else if (eventName === "open_session" && typeof payload?.sessionId === "string" && /^[\w-]{1,64}$/.test(payload.sessionId)
+          && (payload.hostId || "") === (remoteInVsCode() ? state.host.host_id : "")) {
         openSession(payload.sessionId);
       } else if (eventName === "visibility") {
         state.quotaVisible = payload.visible;
@@ -3683,19 +3749,133 @@
     });
   }
 
-  async function bootstrap() {
+  function renderHosts(hosts, selected) {
+    const rows = hosts.filter((host) => host && /^[A-Za-z0-9_-]{1,64}$/.test(host.host_id));
+    state.hosts = rows;
+    const select = byId("web-host");
+    select.replaceChildren(...rows.map((host) => {
+      const count = Number.isInteger(host.attention_count) ? ` · Требуют внимания: ${host.attention_count}`
+        : webMode ? "" : " · Требуют внимания: —";
+      return option(host.host_id, `${host.label || host.host_id} · ${host.online ? "В сети" : "Нет связи"}${count}`);
+    }));
+    select.value = select.dataset.selected = selected;
+    const current = rows.find((host) => host.host_id === selected);
+    if (current) select.dataset.online = String(Boolean(current.online));
+    byId("web-host-label").hidden = !rows.length;
+    byId("web-host-controls").hidden = !webMode && !rows.length;
+  }
+
+  function scheduleHosts() {
+    clearTimeout(state.hostTimer);
+    if (!bridge.listHosts || state.hosts.length < 2) return;
+    state.hostTimer = setTimeout(async () => {
+      if (state.quotaVisible && document.visibilityState !== "hidden") {
+        try {
+          const hosts = await bridge.listHosts();
+          if (state.host && hosts.some((host) => host.host_id === state.host.host_id)) {
+            renderHosts(hosts, state.host.host_id);
+          }
+        } catch (_err) {}
+      }
+      scheduleHosts();
+    }, 30000);
+  }
+
+  function switchHost(host) {
+    saveWebDraft(state);
+    if (secondary.activeSession) saveWebDraft(secondary);
+    closeSecondary();
+    ++state.openToken;
+    detachStream();
+    clearConversation();
+    closeSessionMenu();
+    resetDelete();
+    activeReview = null;
+    removal = null;
+    raceDraft = null;
+    for (const dialog of [diffDialog, removeDialog, raceDialog]) {
+      if (dialog.open) dialog.close();
+    }
+    state.host = host;
+    bridge.setHost(host);
+    state.globalAfter = 0;
+    state.globalEpoch = "";
+    state.sessions = [];
+    state.archiveRows.clear();
+    state.deletedRows.clear();
+    state.archiveCounts.clear();
+    state.deletedCounts.clear();
+    state.archivedCount = state.deletedCount = 0;
+    state.listMode = "all";
+    state.sessionLinks.clear();
+    state.groupSelectionIds.clear();
+    state.treeExpandedOverrides.clear();
+    state.groupExpanded.clear();
+    state.historyItems = [];
+    state.historyIndexing = false;
+    state.searchResults = [];
+    state.searchPending = false;
+    state.searchError = "";
+    state.projectCwd = "";
+    state.taskDraft = null;
+    state.newSessionDraft = null;
+    updatePeerRuns("sessions", []);
+    updatePeerRuns("history", []);
+    draftGit = null;
+    clearTimeout(state.historyTimer);
+    clearTimeout(state.searchTimer);
+    ++state.listRequest;
+    ++state.historyRequest;
+    ++state.projectRequest;
+    ++state.searchRequest;
+    state.quotas = null;
+    state.models = [];
+    state.autoRouting = false;
+    design.capture = design.next = null;
+    design.seen = "";
+    byId("btn-design").hidden = true;
+    byId("design-preview").hidden = true;
+    byId("design-image").replaceChildren();
+    showDesignPanel(false);
+    restoreWebDraft(state);
+    renderModels();
+    renderQuotas();
+    renderSessionList();
+    updateControls();
+    return bootstrap(true);
+  }
+
+  async function bootstrap(switched = false) {
     const boot = ++state.bootstrapToken;
     const token = state.openToken;
     const selectedId = state.openingId || state.activeSession?.id;
     state.unsubscribeGlobal?.();
     state.unsubscribeGlobal = null;
     state.globalSessions = null;
+    state.quotaLoading = false;
+    clearTimeout(state.quotaTimer);
     try {
       setConnDot("warn", "Подключаюсь к локальному шлюзу…");
       const cfg = await bridge.getConfig();
       if (boot !== state.bootstrapToken) return;
       state.quotaVisible = !cfg || cfg.visible !== false;
-      state.workspaceCwd = (cfg && cfg.workspaceCwd) || "";
+      let initialSessionId = cfg?.initialSessionId;
+      if (webMode) {
+        renderHosts(cfg?.hosts || [], cfg?.hostId || "");
+        state.host = state.hosts.find((host) => host.host_id === cfg?.hostId) || null;
+      } else if (bridge.listHosts && !switched) {
+        const hosts = await bridge.listHosts().catch(() => state.hosts);
+        if (boot !== state.bootstrapToken) return;
+        const initial = cfg?.initialHostId;
+        state.host ??= hosts.find((host) => host.host_id === initial) || hosts.find((host) => host.local) || null;
+        if (initial && state.host?.host_id !== initial) initialSessionId = "";
+        bridge.setHost(state.host);
+        renderHosts(hosts, state.host?.host_id || "");
+      } else if (switched) {
+        renderHosts(state.hosts, state.host.host_id);
+      }
+      scheduleHosts();
+      state.workspaceCwd = remoteInVsCode() ? "" : (cfg?.workspaceCwd || "");
       state.taskTrackerUrl = (cfg?.taskTrackerUrl || (webMode ? window.location?.origin : "") || "").replace(/\/+$/, "");
       if (!token && taskKeyPattern.test(cfg?.taskKey || "")) {
         state.taskDraft = { taskKey: cfg.taskKey, projectId: cfg.projectId || "", cwd: cfg.workspaceCwd };
@@ -3708,31 +3888,28 @@
         el.btnPickFiles.hidden = true;
         byId("btn-attach-menu").hidden = true;
         el.inputText.placeholder = "Напишите сообщение…";
-        const select = byId("web-host");
-        const hosts = cfg?.hosts || [];
-        select.replaceChildren(...hosts.map((host) => {
-          const option = document.createElement("option");
-          option.value = host.host_id;
-          option.textContent = host.online ? host.label : `${host.label} · нет связи`;
-          return option;
-        }));
-        select.value = select.dataset.selected = cfg?.hostId || "";
-        byId("web-host-label").hidden = !hosts.length;
         if (!cfg?.basePath) throw new Error("В Пульте нет настроенных хостов чата.");
       }
       const health = await bridge.request("GET", "/api/health");
       if (boot !== state.bootstrapToken) return;
-      byId("btn-design").hidden = !designEnabled || !health?.design_mode;
-      setConnDot("ok", "Локальный шлюз доступен");
+      if (state.globalEpoch && health?.epoch && health.epoch !== state.globalEpoch) {
+        state.globalAfter = 0;
+        state.sessionLinks.clear();
+        state.archiveRows.clear();
+        state.deletedRows.clear();
+      }
+      state.globalEpoch = health?.epoch || state.globalEpoch;
+      byId("btn-design").hidden = !designEnabled() || !health?.design_mode;
+      setConnDot("ok", "Шлюз доступен");
       showHostStatus();
       showBanner("", false);
       await Promise.all([loadModels(), loadQuotas(), loadSessions(), loadHistory(), loadProjects(), refreshDraftGit()]);
       if (boot !== state.bootstrapToken) return;
       let opening;
-      if (token !== state.openToken || state.previewHistory || (token && !selectedId)) {
+      if (token !== state.openToken || state.previewHistory || (token && !selectedId && !switched)) {
         updateControls();
-      } else if (selectedId || cfg?.initialSessionId) {
-        opening = openSession(selectedId || cfg.initialSessionId);
+      } else if (selectedId || (initialSessionId && !switched)) {
+        opening = openSession(selectedId || initialSessionId);
       } else if (state.taskDraft) {
         createNewSessionDraft();
       } else if (state.sessions.length && !mobileChats()) {
@@ -3745,8 +3922,10 @@
     } catch (err) {
       if (boot !== state.bootstrapToken) return;
       setConnDot("danger", `Шлюз недоступен: ${err.message}`);
-      if (webMode) showHostStatus(err.message, true);
-      else showBanner(`Локальный шлюз недоступен: ${err.message}. Проверьте python -m gateway serve или нажмите «Перезапустить шлюз».`, true);
+      if (webMode || remoteInVsCode()) {
+        showHostStatus(err.message, true);
+        if (state.host) subscribeSessionList(true);
+      } else showBanner(`Локальный шлюз недоступен: ${err.message}. Проверьте python -m gateway serve или нажмите «Перезапустить шлюз».`, true);
     }
   }
 

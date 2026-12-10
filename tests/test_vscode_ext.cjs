@@ -948,6 +948,152 @@ test("WebBridge uses the Pult cookie and X-Pult, and receives SSE without a gate
 });
 
 const tick = () => new Promise(setImmediate);
+
+test("VS Code validates host registry, remote API paths and SSE identity", () => {
+  const id = "s_" + "a".repeat(32);
+  const remote = "/api/hosts/build_2/api";
+  const api = (method, path) => ext.validateWebviewMessage({ type: "api_request", payload: { method, path } });
+  for (const [method, path] of [["GET", "/api/hosts"], ["GET", "/api/hosts/quotas"],
+    ["GET", remote + "/events"], ["POST", remote + `/sessions/${id}/messages`],
+    ["GET", remote + `/sessions/${id}/stream?after=2`]]) {
+    assert.equal(api(method, path).payload.path, path);
+  }
+  for (const path of [remote + "/hosts/remote/api/events", remote + "/design/status",
+    remote + "/%2e%2e/models", remote + "/history/codex/..", remote + "/sessions/s_invalid",
+    "/api/hosts/local/api/events", "/api/hosts/invalid%2Fid/api/events"]) {
+    assert.throws(() => api("GET", path));
+  }
+  assert.throws(() => api("POST", "/api/hosts"));
+  assert.throws(() => api("DELETE", remote + `/sessions/${id}/messages`));
+  const sse = (payload) => ext.validateWebviewMessage({ type: "sse_open", streamId: "st_1", payload });
+  assert.deepEqual(sse({ sessionId: id, hostId: "build_2", afterId: 9, expectedEpoch: "g_first" }).payload,
+    { sessionId: id, hostId: "build_2", afterId: 9, expectedEpoch: "g_first" });
+  assert.throws(() => sse({ sessionId: "global", hostId: "invalid/host" }));
+  assert.throws(() => sse({ sessionId: id, hostId: "build_2", expectedEpoch: "g_first\r\n" }));
+});
+
+test("VS Code host switch routes RPC and SSE, hides Design Mode and uses the new epoch snapshot", async () => {
+  let fromHost;
+  const vmModule = { exports: {} };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, "../vscode-ext/ui/bridge.js"), "utf8"), {
+    module: vmModule, window: { addEventListener: (_type, callback) => { fromHost = callback; } },
+    setTimeout() {}, clearTimeout() {},
+  });
+  const registry = [
+    { host_id: "desktop", local: true, online: true, label: "Рабочий ПК", attention_count: 0 },
+    { host_id: "build", local: false, online: true, label: "Сборка", attention_count: 3 },
+    { host_id: "offline", local: false, online: false, label: "Резерв" },
+  ];
+  const session = (suffix, title) => ({ id: "s_" + suffix.repeat(32), title, provider: "codex", status: "idle" });
+  const local = session("a", "Локальный"), remote = session("b", "Удалённый"), fresh = session("c", "После запуска");
+  const seen = [];
+  const prefix = "/api/hosts/build";
+  let remoteEpoch = "g_first";
+  function receive(message) { fromHost({ data: message }); }
+  const client = vmModule.exports.createVsCodeBridge({
+    getState: () => ({}),
+    setState() {},
+    postMessage(raw) {
+      assert.doesNotMatch(JSON.stringify(raw), /Authorization|Bearer|token_file/i);
+      const message = ext.validateWebviewMessage(raw);
+      seen.push(message);
+      if (!message.reqId) return;
+      let result = {};
+      if (message.type === "get_config") result = { visible: true };
+      if (message.type === "api_request") {
+        const path = message.payload.path;
+        const isRemote = path.startsWith(prefix);
+        const route = isRemote ? path.slice(prefix.length) : path;
+        const epoch = isRemote ? remoteEpoch : "g_local";
+        const row = isRemote ? remote : local;
+        if (route === "/api/hosts") result = { hosts: registry };
+        if (route === "/api/health") result = { design_mode: true, epoch };
+        if (route.startsWith("/api/sessions?")) result = { sessions: [row] };
+        if (route === "/api/sessions/" + row.id) result = { session: row, epoch, stream_after_event_id: 7 };
+      }
+      queueMicrotask(() => receive({ type: "rpc_response", reqId: message.reqId, ok: true, result }));
+    },
+  });
+  const elements = mountChat(client, { acquireVsCodeApi: () => ({}) });
+  const get = (id) => elements.get(id);
+  const rows = () => get("session-list").children.filter((row) => row.dataset.sessionId).map((row) => row.dataset.sessionId);
+  await tick();
+  const select = get("web-host");
+  assert.equal(get("web-host-controls").hidden, false);
+  assert.match(select.children[1].textContent, /В сети.*Требуют внимания: 3/);
+  assert.match(select.children[2].textContent, /Нет связи/);
+  assert.equal(select.value, "desktop");
+  assert.equal(get("btn-design").hidden, false);
+  assert.ok(rows().includes(local.id));
+
+  select.value = "build";
+  await select.handlers.get("change")({ currentTarget: select });
+  assert.equal(get("btn-design").hidden, true);
+  assert.equal(get("design-panel").hidden, true);
+  assert.ok(rows().includes(remote.id));
+  assert.ok(!rows().includes(local.id));
+  assert.ok(seen.some((msg) => msg.payload?.path === prefix + "/api/sessions/" + remote.id));
+  const streams = () => seen.filter((msg) => msg.type === "sse_open" && msg.payload.hostId === "build");
+  assert.ok(streams().some((msg) => msg.payload.sessionId === remote.id && msg.payload.expectedEpoch === "g_first"));
+  const global = streams().find((msg) => msg.payload.sessionId === "global");
+  const emit = (type, epoch, event_id, payload) => receive({ type: "sse_event", streamId: global.streamId,
+    event: { type, epoch, host_id: "build", event_id, payload } });
+  emit("snapshot", "g_first", 90, { sessions: [remote], through_event_id: 90 });
+  emit("session_updated", "g_second", 1, { session: fresh });
+  assert.ok(!rows().includes(fresh.id));
+  remoteEpoch = "g_second";
+  emit("snapshot", "g_second", 0, { sessions: [fresh], through_event_id: 0 });
+  emit("session_updated", "g_second", 1, { session: remote });
+  await tick();
+  assert.ok(rows().includes(fresh.id));
+  assert.ok(rows().includes(remote.id));
+  assert.ok(streams().some((msg) => msg.payload.sessionId === remote.id && msg.payload.expectedEpoch === "g_second"));
+
+  select.value = "desktop";
+  await select.handlers.get("change")({ currentTarget: select });
+  assert.equal(get("btn-design").hidden, false);
+  assert.ok(rows().includes(local.id));
+  assert.ok(!rows().includes(remote.id));
+});
+
+test("Extension Host SSE resumes a remote stream after the reset snapshot watermark", async () => {
+  const requests = [];
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "orch-ext-remote-"));
+  const tokenPath = path.join(tmp, "orch-gateway.token");
+  fs.writeFileSync(tokenPath, "fixture-local-bearer");
+  const server = http.createServer((req, res) => {
+    requests.push({ path: req.url, headers: req.headers });
+    const first = requests.length === 1;
+    const event = { type: first ? "snapshot" : "session_updated", event_id: first ? 1 : 3,
+      host_id: "build", epoch: "g_second", payload: first ? { through_event_id: 2, sessions: [] } : {} };
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    res.end(`id: ${event.event_id}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  let close;
+  try {
+    const client = new ext.GatewayClient({ port: server.address().port, tokenPath });
+    await new Promise((resolve, reject) => {
+      const deadline = setTimeout(() => reject(new Error("remote SSE reconnect timed out")), 4000);
+      close = client.openSseStream("global", 73, (event) => {
+        if (event.type === "session_updated") {
+          clearTimeout(deadline);
+          close();
+          resolve();
+        }
+      }, undefined, { hostId: "build", expectedEpoch: "g_first" });
+    });
+    assert.deepEqual(requests.map(({ path, headers }) => [path, headers["last-event-id"],
+      headers["x-expected-epoch"], headers.authorization]), [
+      ["/api/hosts/build/api/events", "73", "g_first", "Bearer fixture-local-bearer"],
+      ["/api/hosts/build/api/events", "2", "g_second", "Bearer fixture-local-bearer"],
+    ]);
+  } finally {
+    close?.();
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
 const clickEvent = () => ({ stopPropagation() {}, preventDefault() {} });
 
 test("C2 selects a registered host and reports a 503 with its status", async () => {

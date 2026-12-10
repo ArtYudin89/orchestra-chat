@@ -20,6 +20,8 @@ from . import worktree
 from .catalog import Catalog, Quotas
 from .design_mode import ARTIFACT_ID, DesignMode
 from .history import HISTORY_LIMIT
+from .hosts import (HOST_ID, UNAVAILABLE, RemoteUnavailable, fetch_quotas, gather, host_status,
+                    load_hosts, probe, quotas_by_pool, read_json, stream_frames)
 from .locks import ProviderBusy, ProviderLocks, clean_droid_settings
 from .manager import DEFAULT_AUTOSLEEP_SEC, Manager, field, identifier, workspace
 from .redact import Redactor
@@ -39,6 +41,14 @@ MAX_BODY = 2 * 1024 * 1024
 SESSION_PATH = re.compile(r"/api/sessions/(s_[a-f0-9]{32})(?:/([a-z-]+)(?:/(q_(?:reroute_t_)?[a-f0-9]{16,32})(/send-now)?)?)?\Z")
 REVIEW_PATH = re.compile(r"/api/sessions/(s_[a-f0-9]{32})/(diff|diff/comment|worktree/remove)\Z")
 HISTORY_PATH = re.compile(r"/api/history/([^/]+)/([^/]+)(/open)?\Z")
+REMOTE_PATH = re.compile(r"/api/hosts/([A-Za-z0-9_-]{1,64})(/api/.*)\Z")
+REMOTE_HISTORY = re.compile(r"/api/history/[a-z][a-z0-9-]{0,31}/[A-Za-z0-9_.@-]{1,240}(/open)?\Z")
+REMOTE_ROUTES = {
+    "GET": {"/api/health", GLOBAL_STREAM, "/api/models", "/api/projects", "/api/projects/git", "/api/search",
+            "/api/quotas", "/api/history", "/api/sessions"},
+    "POST": {"/api/sessions", "/api/sessions/dismiss-errors", "/api/route", "/api/races", "/api/quotas/refresh"},
+}
+REMOTE_SESSION_POST = {"trash", "restore", "sleep", "messages", "handoff", "permission", "interrupt"}
 WEBVIEW = re.compile(r"vscode-webview://[a-zA-Z0-9][a-zA-Z0-9._-]*\Z")
 LOG = logging.getLogger("gateway")
 
@@ -125,6 +135,9 @@ class Gateway:
             self.bearer = ("Bearer " + self.token).encode("ascii")
             self.redactor = Redactor.load(local, self.token, environment, home)
             self.host_id = read_host_id(data_dir, environment, self.redactor)
+            self.remote_hosts = load_hosts(data_dir, environment, self.host_id)
+            if self.remote_hosts:
+                self.redactor = Redactor((*self.redactor.values, *(host.token for host in self.remote_hosts.values())))
             self.epoch = self.instance
             try:
                 autosleep_sec = integer(environment.get("ORCH_AUTOSLEEP_SEC", str(DEFAULT_AUTOSLEEP_SEC)), 2**31 - 1)
@@ -169,6 +182,51 @@ class Gateway:
 
     def log_error(self, label, exc):
         LOG.error("%s", self.redactor.redact_text(f"{label} ({type(exc).__name__})."))
+
+    def health(self, attention=False):
+        with self.store.changed:
+            data = {"ok": True, "service": "orch-gateway", "version": VERSION, "pid": os.getpid(),
+                    "active_sessions": len(self.manager.turns), "host_id": self.host_id, "epoch": self.epoch,
+                    "design_mode": self.manager.design.available}
+            if attention:
+                data["attention_count"] = sum(row["attention"] for row in self.store.project_sessions()
+                                              if not row["deleted_at"])
+            return data
+
+    def quota_snapshot(self, manual=False):
+        status, snapshot = self.quotas.read(manual)
+        for row in snapshot["providers"]:
+            manifest = self.catalog.registry.items.get(row["provider"], {})
+            if manifest.get("subscription_pool_ref"):
+                row["subscription_pool_ref"] = manifest["subscription_pool_ref"]
+        return status, snapshot
+
+
+def remote_route(method, path):
+    """Return whether an allowed route is SSE. Every remote method/path pair is explicit."""
+    if ".." not in path:
+        if path in REMOTE_ROUTES.get(method, ()):
+            return path == GLOBAL_STREAM
+        review = REVIEW_PATH.fullmatch(path)
+        if review and (method, review[2]) in {
+                ("GET", "diff"), ("POST", "diff/comment"), ("POST", "worktree/remove")}:
+            return False
+        history = REMOTE_HISTORY.fullmatch(path)
+        if history and method == ("POST" if history[1] else "GET"):
+            return False
+        session = SESSION_PATH.fullmatch(path)
+        if session:
+            _, action, queue_id, send_now = session.groups()
+            if queue_id:
+                if action == "queue" and method == ("POST" if send_now else "DELETE"):
+                    return False
+            elif action is None and method in {"GET", "PATCH", "DELETE"}:
+                return False
+            elif method == "GET" and action == "stream":
+                return True
+            elif method == "POST" and action in REMOTE_SESSION_POST:
+                return False
+    raise ApiError(404, "Маршрут удалённого шлюза не найден.")
 
 
 class GatewayServer(ThreadingHTTPServer):
@@ -269,8 +327,9 @@ class Handler(BaseHTTPRequestHandler):
         if history_indexing:
             self.send_header("X-History-Indexing", "true")
             self.send_header("Access-Control-Expose-Headers", "X-History-Indexing")
-        if status == 429 and "retry_after" in data:
-            self.send_header("Retry-After", str(data["retry_after"]))
+        retry = data.get("retry_after") if status == 429 else None
+        if type(retry) is int and retry >= 0:
+            self.send_header("Retry-After", str(retry))
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
@@ -283,11 +342,11 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(403, "Метод предварительного запроса запрещён.")
         headers = {value.strip().lower() for value in
                    self.headers.get("Access-Control-Request-Headers", "").split(",") if value.strip()}
-        if not headers <= {"authorization", "content-type", "last-event-id"}:
+        if not headers <= {"authorization", "content-type", "last-event-id", "x-expected-epoch"}:
             raise ApiError(403, "Заголовок предварительного запроса запрещён.")
         self.reply_headers(204)
         self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE")
-        self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, Last-Event-ID")
+        self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, Last-Event-ID, X-Expected-Epoch")
         self.end_headers()
 
     def check_boundaries(self):
@@ -308,14 +367,14 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(403, "Токен шлюза в URL запрещён.")
         if self.command == "OPTIONS":
             return
-        if self.command == "GET" and self.url.path == "/api/health":
+        auth = self.headers.get_all("Authorization", [])
+        if self.command == "GET" and self.url.path == "/api/health" and not auth:
             return
         ticket = query.get("ticket")
         if ticket is not None:
             if stream_session and len(ticket) == 1 and self.app.tickets.consume(stream_session, ticket[0]):
                 return
             raise ApiError(401, "Недействительный билет SSE.")
-        auth = self.headers.get_all("Authorization", [])
         if len(auth) != 1 or not hmac.compare_digest(auth[0].encode("latin-1"), self.app.bearer):
             raise ApiError(401, "Требуется Bearer-токен шлюза.")
 
@@ -362,6 +421,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.preflight()
             elif stream:
                 self.stream(stream, query)
+            elif self.url.path.startswith("/api/hosts/") and self.url.path != "/api/hosts/quotas":
+                self.proxy_remote(query)
             elif self.command == "GET" and self.url.path.startswith("/api/design/artifacts/"):
                 self.design_artifact()
             else:
@@ -409,11 +470,13 @@ class Handler(BaseHTTPRequestHandler):
         method, path = self.command, self.url.path
         store, manager = self.app.store, self.app.manager
         if path == "/api/health" and method == "GET":
-            with store.changed:
-                return 200, {"ok": True, "service": "orch-gateway", "version": VERSION,
-                             "pid": os.getpid(), "active_sessions": len(manager.turns),
-                             "host_id": self.app.host_id, "epoch": self.app.epoch,
-                             "design_mode": manager.design.available}
+            return 200, self.app.health(attention="Authorization" in self.headers)
+        if path == "/api/hosts" and method == "GET":
+            local = host_status(self.app.host_id, "Локальный", True, self.app.health(attention=True))
+            return 200, {"hosts": [local, *gather(self.app.remote_hosts, probe)]}
+        if path == "/api/hosts/quotas" and method == "GET":
+            _, local = self.app.quota_snapshot()
+            return 200, quotas_by_pool([(self.app.host_id, local), *gather(self.app.remote_hosts, fetch_quotas)])
         if path.startswith("/api/design/"):
             if not self.local_design_client():
                 raise ApiError(403, "Design Mode доступен локально.")
@@ -449,7 +512,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == GLOBAL_STREAM + "/stream-ticket" and method == "POST":
             return 200, self.app.tickets.issue(GLOBAL_STREAM)
         if (path, method) in (("/api/quotas", "GET"), ("/api/quotas/refresh", "POST")):
-            return self.app.quotas.read(manual=method == "POST")
+            return self.app.quota_snapshot(manual=method == "POST")
         if path == "/api/projects" and method == "GET":
             projects, indexing = manager.projects()
             return 200, {"projects": projects}, indexing
@@ -535,6 +598,7 @@ class Handler(BaseHTTPRequestHandler):
             if method == "GET":
                 with store.changed:
                     detail = store.detail(session_id)
+                    detail.update(host_id=self.app.host_id, epoch=self.app.epoch)
                 session = detail["session"]
                 if session["parent_native_key"] or session["native_session_id"] and manager.history.ready:
                     manager.history.session_extras([session], session["cwd"])
@@ -572,12 +636,80 @@ class Handler(BaseHTTPRequestHandler):
                     return 200, self.app.tickets.issue(session_id)
         raise ApiError(404, "Маршрут не найден.")
 
-    def stream(self, session_id, query):
+    def stream_cursor(self, query):
         last = self.headers.get_all("Last-Event-ID", [])
         if len(last) > 1:
             raise ApiError(400, "Неоднозначный Last-Event-ID.")
         cursor = last[0] if last and last[0] else query.get("after", [None])[0]
-        after = integer(cursor, 2**63 - 1) if cursor is not None else 0
+        after = integer(cursor, 2**63 - 1) if cursor is not None else None
+        epochs = self.headers.get_all("X-Expected-Epoch", [])
+        if len(epochs) > 1 or (epochs and not HOST_ID.fullmatch(epochs[0])):
+            raise ApiError(400, "Некорректный X-Expected-Epoch.")
+        return after, epochs[0] if epochs else None
+
+    def proxy_remote(self, query):
+        match = REMOTE_PATH.fullmatch(self.url.path)
+        host = self.app.remote_hosts.get(match[1]) if match else None
+        if not host:
+            raise ApiError(404, "Удалённый хост не найден.")
+        path = match[2]
+        stream = remote_route(self.command, path)
+        if query.keys() & {"ticket", "token", "access_token"} or any(
+                secret in value for secret in self.app.redactor.values
+                for key, values in query.items() for value in (key, *values)):
+            raise ApiError(403, "Учётные данные в URL запрещены.")
+        cursor, epoch = self.stream_cursor(query) if stream else (None, None)
+        target = path + ("?" + self.url.query if self.url.query else "")
+        body = encode(self.body()).encode("utf-8") if self.command in {"POST", "PATCH", "DELETE"} else None
+        started = False
+        try:
+            # If an upstream sends a new epoch without the reset frame, reopen with no cursor.
+            for _ in range(2):
+                with host.request(self.command, target, body, cursor=cursor, epoch=epoch, stream=stream) as response:
+                    if not stream or response.status != 200:
+                        if response.status in {401, 502, 503, 504} or 300 <= response.status < 400:
+                            raise RemoteUnavailable(UNAVAILABLE)
+                        data = read_json(response)
+                        if path == "/api/health" or "epoch" in data and SESSION_PATH.fullmatch(path):
+                            data["host_id"] = host.host_id
+                        if not started:
+                            self.json(response.status, data, response.headers.get("X-History-Indexing") == "true")
+                        return
+                    if response.headers.get_content_type() != "text/event-stream":
+                        raise RemoteUnavailable(UNAVAILABLE)
+                    if not started:
+                        self.reply_headers(200, "text/event-stream; charset=utf-8")
+                        self.send_header("X-Accel-Buffering", "no")
+                        self.end_headers()
+                        started = True
+                    for event in stream_frames(response):
+                        if self.app.manager.closed:
+                            return
+                        if event is None:
+                            self.wfile.write(b": keepalive\n\n")
+                            continue
+                        event_epoch = event["epoch"]
+                        if epoch is not None and event_epoch != epoch and event["type"] != "snapshot":
+                            target, cursor = path, None
+                            break
+                        epoch = event_epoch
+                        if event["type"] != "design_captured":
+                            self.write_event({**event, "host_id": host.host_id})
+                    else:
+                        return
+        except RemoteUnavailable:
+            if not started:
+                raise ApiError(503, UNAVAILABLE) from None
+
+    def write_event(self, event):
+        safe = self.app.redactor.value(event)
+        kind = self.app.redactor.redact_text(event["type"])
+        self.wfile.write(f"id: {event['event_id']}\nevent: {kind}\ndata: {encode(safe)}\n\n".encode("utf-8"))
+        self.wfile.flush()
+
+    def stream(self, session_id, query):
+        cursor, expected = self.stream_cursor(query)
+        after = cursor or 0
         store, manager = self.app.store, self.app.manager
         global_stream = session_id == GLOBAL_STREAM
         # The local VS Code client requests SSE explicitly. The Pult relay uses
@@ -588,9 +720,12 @@ class Handler(BaseHTTPRequestHandler):
         with store.changed:
             manager.available()
             if global_stream:
-                snapshot = store.global_snapshot(after if cursor is not None else None)
+                snapshot = store.global_snapshot(cursor if expected in {None, self.app.epoch} else None)
             else:
-                store.session(session_id)
+                session = store.session(session_id)
+                if expected not in {None, self.app.epoch} or after > session["last_event_id"]:
+                    detail = store.detail(session_id)
+                    snapshot = {"type": "snapshot", "event_id": detail["stream_after_event_id"], "payload": detail}
         self.reply_headers(200, "text/event-stream; charset=utf-8")
         self.send_header("X-Accel-Buffering", "no")
         self.end_headers()
@@ -599,15 +734,13 @@ class Handler(BaseHTTPRequestHandler):
             with store.changed:
                 if manager.closed:
                     return
-                if global_stream:
-                    if snapshot is None and not store.has_global_cursor(after):
-                        snapshot = store.global_snapshot()
-                    if snapshot is not None:
-                        events = [snapshot]
-                        snapshot = None
-                    else:
-                        events = ([event for event in store.global_events if event["event_id"] > after]
-                                  if after < store.global_seq else [])
+                if global_stream and snapshot is None and not store.has_global_cursor(after):
+                    snapshot = store.global_snapshot()
+                if snapshot is not None:
+                    events = [snapshot]
+                    snapshot = None
+                elif global_stream:
+                    events = [event for event in store.global_events if event["event_id"] > after]
                 else:
                     events = store.events_after(session_id, after)
                 if not events:
@@ -626,6 +759,5 @@ class Handler(BaseHTTPRequestHandler):
                 after = event["event_id"]
                 if event["type"] == "design_captured" and not design_stream:
                     continue
-                safe = encode(self.app.redactor.value(event))
-                self.wfile.write(f"id: {after}\nevent: {event['type']}\ndata: {safe}\n\n".encode("utf-8"))
+                self.write_event({**event, "host_id": self.app.host_id, "epoch": self.app.epoch})
             self.wfile.flush()

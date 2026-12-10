@@ -1,7 +1,7 @@
 /* HostBridge abstraction shared by C1 (VS Code Webview) and C2 (Browser/Pult #chat).
  * - In VS Code Webview: all HTTP & SSE calls go via extension host postMessage,
  *   so the bearer token never enters Webview JS/DOM and CORS/PNA issues never arise.
- * - In Browser (C2): uses direct fetch() + streaming SSE reader with Authorization header.
+ * - In Browser (C2): uses same-origin fetch() and SSE with the Pult session cookie.
  */
 (function (root, factory) {
   const api = factory();
@@ -102,8 +102,36 @@
     };
   }
 
+  function createSseCursor(afterId, expectedEpoch) {
+    let after = Number(afterId) || 0;
+    let epoch = expectedEpoch || "";
+    return {
+      get after() { return after; },
+      headers() {
+        return { ...(after > 0 ? { "Last-Event-ID": String(after) } : {}),
+          ...(epoch ? { "X-Expected-Epoch": epoch } : {}) };
+      },
+      read(frame, onEpochChange) {
+        let event;
+        try { event = JSON.parse(frame.data); } catch (_err) { return null; }
+        if (!event || typeof event !== "object") return null;
+        if (epoch && event.epoch && epoch !== event.epoch && event.type !== "snapshot") {
+          after = 0;
+          onEpochChange();
+          return null;
+        }
+        epoch = event.epoch || epoch;
+        const id = /^\d+$/.test(frame.id) ? Number(frame.id) : event.event_id;
+        if (event.type === "snapshot") after = event.payload?.through_event_id ?? id ?? 0;
+        else if (Number.isSafeInteger(id)) after = Math.max(after, id);
+        return event;
+      },
+    };
+  }
+
   function createVsCodeBridge(vscodeApi) {
     let reqSeq = 0;
+    let remoteHost = "";
     const pending = new Map();
     const streams = new Map();
     const listeners = new Set();
@@ -165,30 +193,36 @@
       getState() { return vscodeApi.getState() || {}; },
       setState(value) { vscodeApi.setState(value); },
       savePastedImage(payload) { return callHost("save_pasted_image", payload); },
+      async listHosts() {
+        const data = await callHost("api_request", { method: "GET", path: "/api/hosts" }, 15000);
+        return data?.hosts || [];
+      },
+      setHost(host) { remoteHost = host && !host.local ? host.host_id : ""; },
       getConfig() {
         return callHost("get_config");
       },
       request(method, apiPath, body, { timeoutMs } = {}) {
-        return callHost("api_request", { method, path: apiPath, body }, timeoutMs);
+        const path = remoteHost ? `/api/hosts/${remoteHost}${apiPath}` : apiPath;
+        return callHost("api_request", { method, path, body }, timeoutMs);
       },
-      subscribeStream(sessionId, afterId, onEvent, onStatus) {
+      subscribeStream(sessionId, afterId, onEvent, onStatus, expectedEpoch) {
         const streamId = `st_${++reqSeq}`;
         streams.set(streamId, { onEvent, onStatus });
         vscodeApi.postMessage({
           type: "sse_open",
           streamId,
-          payload: { sessionId, afterId: Number(afterId) || 0 },
+          payload: { sessionId, afterId: Number(afterId) || 0, hostId: remoteHost, expectedEpoch },
         });
         return () => {
           streams.delete(streamId);
           vscodeApi.postMessage({ type: "sse_close", streamId });
         };
       },
-      subscribeGlobalEvents(onEvent, onStatus) {
-        return this.subscribeStream("global", 0, onEvent, onStatus);
+      subscribeGlobalEvents(onEvent, onStatus, expectedEpoch) {
+        return this.subscribeStream("global", 0, onEvent, onStatus, expectedEpoch);
       },
       notifyAttention(payload) {
-        vscodeApi.postMessage({ type: "notifyAttention", payload });
+        vscodeApi.postMessage({ type: "notifyAttention", payload: { ...payload, hostId: remoteHost } });
       },
       openExternal(url) {
         return callHost("openExternal", { url });
@@ -206,7 +240,7 @@
         return callHost("pick_files");
       },
       openInNewTab(sessionId) {
-        return callHost("open_in_tab", { sessionId: sessionId || "" });
+        return callHost("open_in_tab", { sessionId: sessionId || "", hostId: remoteHost });
       },
       restartGateway() {
         return callHost("restart_gateway");
@@ -290,24 +324,23 @@
         }
         return data;
       },
-      subscribeStream(sessionId, afterId, onEvent, onStatus) {
+      subscribeStream(sessionId, afterId, onEvent, onStatus, expectedEpoch) {
         const controller = new AbortController();
+        const hostPath = basePath;
+        const cursor = createSseCursor(afterId, expectedEpoch);
         let closed = false;
-        let lastId = Number(afterId) || 0;
 
         async function run() {
           let attempt = 0;
           while (!closed) {
             try {
               if (onStatus) onStatus("connecting", "");
-              const headers = { Accept: "text/event-stream" };
-              if (lastId > 0) {
-                headers["Last-Event-ID"] = String(lastId);
-              }
+              const headers = { Accept: "text/event-stream", ...cursor.headers() };
               const streamPath = sessionId === "global" ? "/api/events"
-                : `/api/sessions/${encodeURIComponent(sessionId)}/stream?after=${lastId}`;
+                : `/api/sessions/${encodeURIComponent(sessionId)}/stream?after=${cursor.after}`;
               const resp = await fetchLocal(
-                apiUrl(streamPath), { method: "GET", headers, signal: controller.signal }
+                hostPath ? hostPath + streamPath : apiUrl(streamPath),
+                { method: "GET", headers, signal: controller.signal }
               );
               if (!resp.ok) await responseJson(resp);
               if (!resp.ok || !resp.body) {
@@ -317,26 +350,22 @@
               if (onStatus) onStatus("connected", "");
               const reader = resp.body.getReader();
               const decoder = new TextDecoder("utf-8");
+              let restart = false;
               const parser = createSseParser((frame) => {
-                if (frame.id && /^\d+$/.test(frame.id)) {
-                  lastId = frame.event === "snapshot" ? Number(frame.id) : Math.max(lastId, Number(frame.id));
-                }
-                try {
-                  const parsed = JSON.parse(frame.data);
-                  if (parsed && typeof parsed.event_id === "number") {
-                    lastId = Math.max(lastId, parsed.event_id);
-                  }
-                  onEvent(parsed);
-                } catch (_err) {
-                  // Ignore malformed SSE payload
-                }
+                if (closed || restart) return;
+                const event = cursor.read(frame, () => {
+                  restart = true;
+                  onStatus?.("epoch_changed", "");
+                });
+                if (event) onEvent(event);
               });
-              while (!closed) {
+              while (!closed && !restart) {
                 const { value, done } = await reader.read();
                 if (done) break;
                 parser.feed(decoder.decode(value, { stream: true }));
               }
               parser.flush();
+              if (restart && !closed) await reader.cancel();
               if (!closed) throw new Error("Поток закрыт.");
             } catch (err) {
               if (closed) break;
@@ -355,8 +384,8 @@
           controller.abort();
         };
       },
-      subscribeGlobalEvents(onEvent, onStatus) {
-        return this.subscribeStream("global", 0, onEvent, onStatus);
+      subscribeGlobalEvents(onEvent, onStatus, expectedEpoch) {
+        return this.subscribeStream("global", 0, onEvent, onStatus, expectedEpoch);
       },
       notifyAttention() {},
       async openFile(filePath, line) {
@@ -391,6 +420,7 @@
   return {
     parseUriList,
     createSseParser,
+    createSseCursor,
     createVsCodeBridge,
     createWebBridge,
   };

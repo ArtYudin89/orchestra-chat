@@ -6,7 +6,7 @@ const http = require("http");
 const path = require("path");
 const os = require("os");
 const { spawn, spawnSync } = require("child_process");
-const { createSseParser } = require("./ui/bridge.js");
+const { createSseParser, createSseCursor } = require("./ui/bridge.js");
 const { attentionDismissed } = require("./ui/render.js");
 
 let vscode = null;
@@ -39,6 +39,12 @@ const TASK_KEY = /^(?:[A-Z]{2,10}|[A-Z0-9]{1,6})-[0-9]{1,6}$/;
 const NOTICE_SECRET = /\b(?:bearer\s+[a-z0-9._~-]{8,}|(?:sk-|gh[pousr]_)[a-z0-9_-]{8,}|[a-f0-9]{64})\b|(?:password|api[_-]?key|token)\s*[:=]\s*\S+/gi;
 const MAX_DIFF_CHARS = 2 * 1024 * 1024;
 const MAX_BODY_CHARS = 2 * 1024 * 1024;
+const REMOTE_ROUTES = {
+  GET: /^(?:health|models|projects(?:\/git)?|search|quotas|history|sessions|events)$/,
+  POST: /^(?:sessions(?:\/dismiss-errors)?|route|races|quotas\/refresh)$/,
+};
+const REMOTE_HISTORY = /^history\/[a-z][a-z0-9-]{0,31}\/[A-Za-z0-9_.@-]{1,240}(\/open)?$/;
+const REMOTE_SESSION = /^sessions\/s_[a-f0-9]{32}(?:\/(.*))?$/;
 
 function validatePort(port) {
   const num = Number(port);
@@ -48,12 +54,35 @@ function validatePort(port) {
   return num;
 }
 
-function validateApiPath(apiPath) {
+function remoteRouteAllowed(method, route) {
+  if (REMOTE_ROUTES[method]?.test(route)) return true;
+  const history = REMOTE_HISTORY.exec(route);
+  if (history) return method === (history[1] ? "POST" : "GET");
+  const session = REMOTE_SESSION.exec(route);
+  if (!session) return false;
+  const action = session[1];
+  if (action === undefined) return ["GET", "PATCH", "DELETE"].includes(method);
+  if (method === "GET") return ["stream", "diff"].includes(action);
+  if (method === "DELETE") return /^queue\/q_(?:reroute_t_)?[a-f0-9]{16,32}$/.test(action);
+  return method === "POST" && /^(?:trash|restore|sleep|messages|handoff|permission|interrupt|diff\/comment|worktree\/remove|queue\/q_(?:reroute_t_)?[a-f0-9]{16,32}\/send-now)$/.test(action);
+}
+
+function validateApiPath(apiPath, method) {
   if (typeof apiPath !== "string" || !apiPath.startsWith("/api/")) {
     throw new Error("Разрешены только локальные пути /api/…");
   }
   if (apiPath.length > 1024 || /[\r\n\0]/.test(apiPath) || apiPath.includes("://") || apiPath.includes("..")) {
     throw new Error("Недопустимый путь API.");
+  }
+  const pathPart = apiPath.split("?", 1)[0];
+  if (pathPart === "/api/hosts" || pathPart === "/api/hosts/quotas") {
+    if (method && method !== "GET") throw new Error("Маршрут хостов доступен для чтения.");
+  } else if (pathPart.startsWith("/api/hosts/")) {
+    const remote = /^\/api\/hosts\/([A-Za-z0-9_-]{1,64})\/api\/(.+)$/.exec(pathPart);
+    const methods = method ? [method] : ALLOWED_METHODS;
+    if (!remote || remote[1] === "local" || ![...methods].some((verb) => remoteRouteAllowed(verb, remote[2]))) {
+      throw new Error("Недопустимый маршрут удалённого шлюза.");
+    }
   }
   const params = new URLSearchParams(apiPath.split("?")[1]);
   for (const name of ["include_archived", "only_deleted"]) {
@@ -63,6 +92,13 @@ function validateApiPath(apiPath) {
     }
   }
   return apiPath;
+}
+
+function validateRemoteHost(hostId = "") {
+  if (typeof hostId !== "string" || (hostId && (!SAFE_ID_RE.test(hostId) || hostId === "local"))) {
+    throw new Error("Некорректный идентификатор удалённого хоста.");
+  }
+  return hostId;
 }
 
 function normalizeTaskTrackerUrl(raw) {
@@ -109,6 +145,7 @@ function validateWebviewMessage(msg, taskTrackerUrl = "") {
       throw new Error("Некорректное уведомление о разрешении.");
     }
     return { type: msg.type, payload: { requestId, sessionId,
+      hostId: validateRemoteHost(payload.hostId),
       title: title.replace(NOTICE_SECRET, "[REDACTED]"), detail: detail.replace(NOTICE_SECRET, "[REDACTED]") } };
   }
 
@@ -128,7 +165,7 @@ function validateWebviewMessage(msg, taskTrackerUrl = "") {
     if (!ALLOWED_METHODS.has(method)) {
       throw new Error(`Запрещённый HTTP-метод: ${method}`);
     }
-    const apiPath = validateApiPath(payload.path);
+    const apiPath = validateApiPath(payload.path, method);
     if (payload.body !== undefined) {
       const serialized = JSON.stringify(payload.body);
       if (serialized.length > MAX_BODY_CHARS) {
@@ -145,7 +182,15 @@ function validateWebviewMessage(msg, taskTrackerUrl = "") {
       throw new Error("Некорректный идентификатор потока или сессии.");
     }
     const afterId = Number.isInteger(Number(payload.afterId)) && Number(payload.afterId) >= 0 ? Number(payload.afterId) : 0;
-    return { type: msg.type, streamId, payload: { sessionId, afterId } };
+    const hostId = validateRemoteHost(payload.hostId);
+    const expectedEpoch = payload.expectedEpoch || "";
+    if (expectedEpoch && (typeof expectedEpoch !== "string" || !SAFE_ID_RE.test(expectedEpoch))) {
+      throw new Error("Некорректный epoch потока.");
+    }
+    if (hostId && sessionId !== "global" && !/^s_[a-f0-9]{32}$/.test(sessionId)) {
+      throw new Error("Некорректный идентификатор удалённой сессии.");
+    }
+    return { type: msg.type, streamId, payload: { sessionId, afterId, hostId, expectedEpoch } };
   }
 
   if (msg.type === "sse_close") {
@@ -183,7 +228,7 @@ function validateWebviewMessage(msg, taskTrackerUrl = "") {
     if (sessionId && !SAFE_ID_RE.test(sessionId)) {
       throw new Error("Некорректный идентификатор сессии.");
     }
-    return { type: msg.type, reqId: String(msg.reqId || ""), payload: { sessionId } };
+    return { type: msg.type, reqId: String(msg.reqId || ""), payload: { sessionId, hostId: validateRemoteHost(payload.hostId) } };
   }
 
   if (msg.type === "status_bar") {
@@ -291,7 +336,7 @@ class GatewayClient {
   }
 
   request(method, apiPath, body, timeoutMs = 15000) {
-    validateApiPath(apiPath);
+    validateApiPath(apiPath, method);
     return new Promise((resolve, reject) => {
       const token = apiPath === "/api/health" ? "" : this.readToken();
       const bodyStr = body !== undefined ? JSON.stringify(body) : null;
@@ -429,14 +474,17 @@ class GatewayClient {
     return false;
   }
 
-  openSseStream(sessionId, afterId, onEvent, onStatus) {
+  openSseStream(sessionId, afterId, onEvent, onStatus, { hostId = "", expectedEpoch } = {}) {
     if (!SAFE_ID_RE.test(sessionId)) {
       throw new Error("Некорректный идентификатор сессии для SSE.");
     }
     let closed = false;
     let activeReq = null;
     let retryTimer = null;
-    let lastId = Number(afterId) || 0;
+    const cursor = createSseCursor(afterId, expectedEpoch);
+    const prefix = hostId ? `/api/hosts/${validateRemoteHost(hostId)}` : "";
+    const streamPath = sessionId === "global" ? "/api/events" : `/api/sessions/${encodeURIComponent(sessionId)}/stream`;
+    validateApiPath(prefix + streamPath, "GET");
     let attempt = 0;
 
     const connect = () => {
@@ -447,39 +495,36 @@ class GatewayClient {
       const headers = {
         Host: `127.0.0.1:${this.port}`,
         Accept: "text/event-stream",
+        ...cursor.headers(),
       };
       if (token) headers.Authorization = `Bearer ${token}`;
-      if (lastId > 0) headers["Last-Event-ID"] = String(lastId);
 
       const req = http.request(
         {
           hostname: "127.0.0.1",
           port: this.port,
-          path: sessionId === "global" ? "/api/events" : `/api/sessions/${encodeURIComponent(sessionId)}/stream?after=${lastId}`,
+          path: prefix + streamPath + (sessionId === "global" ? "" : `?after=${cursor.after}`),
           method: "GET",
           headers,
         },
         (res) => {
           if (res.statusCode !== 200) {
             res.resume();
-            scheduleReconnect(`HTTP ${res.statusCode}`);
+            scheduleReconnect(`HTTP ${res.statusCode}`, res.statusCode === 503 ? "unavailable" : "reconnecting");
             return;
           }
           attempt = 0;
           if (onStatus) onStatus("connected", "");
+          let restart = false;
           const parser = createSseParser((frame) => {
-            if (frame.id && /^\d+$/.test(frame.id)) {
-              lastId = frame.event === "snapshot" ? Number(frame.id) : Math.max(lastId, Number(frame.id));
-            }
-            try {
-              const parsed = JSON.parse(frame.data);
-              if (parsed && typeof parsed.event_id === "number") {
-                lastId = Math.max(lastId, parsed.event_id);
-              }
-              onEvent(parsed);
-            } catch (_e) {
-              // Ignore malformed JSON event
-            }
+            if (closed || restart) return;
+            const event = cursor.read(frame, () => {
+              restart = true;
+              onStatus?.("epoch_changed", "");
+              req.destroy();
+              scheduleReconnect("Шлюз перезапустился.");
+            });
+            if (event) onEvent(event);
           });
           res.setEncoding("utf8");
           res.on("data", (chunk) => parser.feed(chunk));
@@ -496,10 +541,10 @@ class GatewayClient {
       req.end();
     };
 
-    const scheduleReconnect = (detail) => {
+    const scheduleReconnect = (detail, status = "reconnecting") => {
       if (closed || retryTimer) return;
       attempt += 1;
-      if (onStatus) onStatus("reconnecting", detail || "");
+      if (onStatus) onStatus(status, detail || "");
       const delay = Math.min(8000, 500 * Math.pow(2, Math.min(attempt, 4)));
       retryTimer = setTimeout(connect, delay);
     };
@@ -593,9 +638,10 @@ function activate(context) {
     );
   }
 
-  function bindWebview(webview, initialSessionId, isVisible, onVisibilityChange, reveal) {
+  function bindWebview(webview, initialSessionId, isVisible, onVisibilityChange, reveal, initialHostId = "") {
     const streams = new Map();
     const sessions = new Map();
+    let selectedHost = initialHostId;
     activeWebviews.add(webview);
     const visibility = onVisibilityChange(() => {
       webview.postMessage({ type: "host_push", event: "visibility", payload: { visible: isVisible() } });
@@ -615,33 +661,36 @@ function activate(context) {
       webview.postMessage({ type: "rpc_response", reqId, ok, result, error, status });
     };
 
-    async function showAttention({ requestId, sessionId, title }) {
+    async function showAttention({ requestId, sessionId, title, hostId = "" }) {
+      if (hostId !== selectedHost) return;
       const session = sessions.get(sessionId);
-      if (session?.deleted_at || attentionDismissed(session) || notifiedRequests.has(requestId)) return;
-      notifiedRequests.add(requestId);
+      const key = `${hostId}:${requestId}`;
+      if (session?.deleted_at || attentionDismissed(session) || notifiedRequests.has(key)) return;
+      notifiedRequests.add(key);
       if (notifiedRequests.size > 128) notifiedRequests.delete(notifiedRequests.values().next().value);
       const shortTitle = (title || "").replace(/\s+/g, " ").trim().slice(0, 80) || "Без названия";
       const action = await vscode.window.showInformationMessage(
         `Оркестр: чат «${shortTitle}» ждёт разрешения`, "Открыть чат");
       if (action !== "Открыть чат") return;
-      if (activeWebviews.has(webview)) {
+      if (activeWebviews.has(webview) && selectedHost === hostId) {
         reveal();
-        if (await webview.postMessage({ type: "host_push", event: "open_session", payload: { sessionId } })) return;
+        if (await webview.postMessage({ type: "host_push", event: "open_session", payload: { sessionId, hostId } })) return;
       }
-      openChatTab(sessionId);
+      openChatTab(sessionId, hostId);
     }
 
-    function relayGlobal(streamId) {
+    function relayGlobal(streamId, hostId) {
       let through = 0;
       return (event) => {
         webview.postMessage({ type: "sse_event", streamId, event });
         const p = event.payload;
+        if (hostId !== selectedHost) return;
         let pending = [];
         if (event.type === "snapshot") {
           through = p.through_event_id ?? event.event_id;
           sessions.clear();
           for (const s of p.sessions) sessions.set(s.id, s);
-          pending = p.pending_permissions;
+          pending = p.pending_permissions || [];
         } else if (event.event_id > through) {
           through = event.event_id;
           if (event.type === "session_updated") sessions.set(p.session.id, p.session);
@@ -652,7 +701,7 @@ function activate(context) {
         if (!isVisible()) {
           for (const req of pending) {
             const session = sessions.get(req.session_id);
-            showAttention({ requestId: req.request_id, sessionId: req.session_id, title: session?.title })
+            showAttention({ requestId: req.request_id, sessionId: req.session_id, title: session?.title, hostId })
               .catch(() => {});
           }
         }
@@ -680,12 +729,13 @@ function activate(context) {
               workspaceCwd: currentWorkspaceCwd(),
               taskTrackerUrl: taskTrackerUrl(),
               initialSessionId: initialSessionId || "",
+              initialHostId,
               visible: isVisible(),
             });
             break;
 
           case "api_request": {
-            if (msg.payload.path === "/api/quotas" && !isVisible()) {
+            if (msg.payload.path.endsWith("/api/quotas") && !isVisible()) {
               reply(msg.reqId, false, null, "Панель квот скрыта.", 409);
               break;
             }
@@ -701,12 +751,18 @@ function activate(context) {
             if (streams.has(msg.streamId)) {
               streams.get(msg.streamId)();
             }
+            const { sessionId, afterId, hostId, expectedEpoch } = msg.payload;
+            if (sessionId === "global" && selectedHost !== hostId) {
+              selectedHost = hostId;
+              sessions.clear();
+            }
             const closeFn = gateway.openSseStream(
-              msg.payload.sessionId,
-              msg.payload.afterId,
-              msg.payload.sessionId === "global" ? relayGlobal(msg.streamId)
+              sessionId,
+              afterId,
+              sessionId === "global" ? relayGlobal(msg.streamId, hostId)
                 : (event) => webview.postMessage({ type: "sse_event", streamId: msg.streamId, event }),
-              (status, detail) => webview.postMessage({ type: "sse_status", streamId: msg.streamId, status, detail })
+              (status, detail) => webview.postMessage({ type: "sse_status", streamId: msg.streamId, status, detail }),
+              { hostId, expectedEpoch }
             );
             streams.set(msg.streamId, closeFn);
             break;
@@ -779,7 +835,7 @@ function activate(context) {
           }
 
           case "open_in_tab":
-            openChatTab(msg.payload.sessionId);
+            openChatTab(msg.payload.sessionId, msg.payload.hostId);
             reply(msg.reqId, true, { ok: true });
             break;
 
@@ -815,7 +871,7 @@ function activate(context) {
     };
   }
 
-  function openChatTab(initialSessionId) {
+  function openChatTab(initialSessionId, initialHostId = "") {
     const panel = vscode.window.createWebviewPanel(
       "pultOrch.chatTab",
       "Оркестр Чат",
@@ -828,7 +884,7 @@ function activate(context) {
     );
     panel.webview.html = renderHtmlForWebview(panel.webview);
     const disposeBinding = bindWebview(panel.webview, initialSessionId || "",
-      () => panel.visible, (listener) => panel.onDidChangeViewState(listener), () => panel.reveal());
+      () => panel.visible, (listener) => panel.onDidChangeViewState(listener), () => panel.reveal(), initialHostId);
     panel.onDidDispose(disposeBinding);
   }
 

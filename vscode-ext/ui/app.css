@@ -871,7 +871,7 @@ button.diff-line:hover { background: var(--bg-input); }
 .web-host-controls label { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
 .web-host-controls select {
   min-width: 0;
-  max-width: min(50vw, 260px);
+  max-width: min(55vw, 360px);
   padding: 4px 8px;
   font: inherit;
   color: var(--fg);
@@ -879,6 +879,7 @@ button.diff-line:hover { background: var(--bg-input); }
   border: 1px solid var(--border);
   border-radius: var(--radius);
 }
+.web-host-controls select[data-online="false"] { border-color: var(--warn); }
 #web-host-status { color: var(--warn); overflow-wrap: anywhere; }
 
 @media (max-width: 760px) {
