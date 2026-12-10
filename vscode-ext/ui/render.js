@@ -330,17 +330,19 @@
       }
       const lines = blk.content.split("\n");
       const out = [];
-      let inUl = false;
-      let inOl = false;
+      const lists = [];
+      const closeList = () => {
+        const list = lists.pop();
+        out.push(`</li></${list.type}>`);
+      };
       const closeLists = () => {
-        if (inUl) { out.push("</ul>"); inUl = false; }
-        if (inOl) { out.push("</ol>"); inOl = false; }
+        while (lists.length) closeList();
       };
       for (let i = 0; i < lines.length; i++) {
         const line = lines[i];
         const trimmed = line.trim();
         if (!trimmed) {
-          closeLists();
+          // Loose lists keep their parent item open across blank lines.
           continue;
         }
         if (line.includes("|") && /^\s*\|?\s*:?-+:?\s*(?:\||$)/.test(lines[i + 1] || "") && lines[i + 2]?.includes("|")) {
@@ -365,18 +367,40 @@
           out.push(`<h${lvl} class="md-h">${renderInline(hMatch[2])}</h${lvl}>`);
           continue;
         }
-        const ulMatch = line.match(/^\s*[-*]\s+(.+)$/);
-        if (ulMatch) {
-          if (inOl) { out.push("</ol>"); inOl = false; }
-          if (!inUl) { out.push("<ul>"); inUl = true; }
-          out.push(`<li>${renderInline(ulMatch[1])}</li>`);
-          continue;
-        }
-        const olMatch = line.match(/^\s*\d+\.\s+(.+)$/);
-        if (olMatch) {
-          if (inUl) { out.push("</ul>"); inUl = false; }
-          if (!inOl) { out.push("<ol>"); inOl = true; }
-          out.push(`<li>${renderInline(olMatch[1])}</li>`);
+        const ulMatch = line.match(/^([ \t]*)[-*]\s+(.+)$/);
+        const olMatch = line.match(/^([ \t]*)(\d+)\.\s+(.+)$/);
+        if (ulMatch || olMatch) {
+          const match = olMatch || ulMatch;
+          const type = olMatch ? "ol" : "ul";
+          const sourceIndent = match[1].replace(/\t/g, "    ").length;
+          let indent = sourceIndent;
+          // Chat replies often omit indentation on bullets below an ordered item.
+          // Treat these as children; the next ordered item returns to its parent.
+          if (type === "ul") {
+            const parent = [...lists].reverse().find((list) =>
+              list.type === "ol" && list.indent === sourceIndent);
+            if (parent) indent += 0.5;
+          }
+          while (lists.length && lists[lists.length - 1].indent > indent) closeList();
+          let current = lists[lists.length - 1];
+          if (current && current.indent === indent && current.type !== type) {
+            closeList();
+            current = lists[lists.length - 1];
+          }
+          // Bound numeric attributes to integers representable by HTML list counters.
+          const parsed = olMatch ? Number(olMatch[2]) : 1;
+          const number = Number.isSafeInteger(parsed) && parsed <= 2147483647 ? parsed : 1;
+          let value = "";
+          if (!current || current.indent < indent) {
+            out.push(type === "ol" && number !== 1 ? `<ol start="${number}">` : `<${type}>`);
+            current = { type, indent, next: number };
+            lists.push(current);
+          } else {
+            out.push("</li>");
+          }
+          if (type === "ol" && number !== current.next) value = ` value="${number}"`;
+          out.push(`<li${value}>${renderInline(olMatch ? olMatch[3] : ulMatch[2])}`);
+          current.next = number + 1;
           continue;
         }
         closeLists();

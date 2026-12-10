@@ -584,6 +584,101 @@ test("renderMarkdown escapes XSS and rejects javascript: links", () => {
   assert.ok(html.includes("&lt;b&gt;tag&lt;/b&gt;"));
 });
 
+// Check nesting, not just tag counts: browsers repair invalid list HTML silently.
+function assertValidMarkdownLists(html) {
+  const stack = [];
+  for (const match of html.matchAll(/<(\/?)(ol|ul|li)\b[^>]*>/g)) {
+    const [, closing, tag] = match;
+    if (closing) {
+      assert.equal(stack.pop(), tag, html);
+    } else {
+      if (tag === "li") assert.ok(["ol", "ul"].includes(stack.at(-1)), html);
+      else if (stack.length) assert.equal(stack.at(-1), "li", html);
+      stack.push(tag);
+    }
+  }
+  assert.deepEqual(stack, [], html);
+}
+
+test("renderMarkdown keeps indented and unindented bullets inside ordered items", () => {
+  for (const indent of ["", "  ", "    ", "\t"]) {
+    const html = render.renderMarkdown(
+      `1. **Review**\n${indent}- Task A\n${indent}- Task B\n\n2. **Links**\n${indent}- Commit\n\n3. **Closed**`
+    );
+    assert.equal(html, '<ol><li><strong>Review</strong><ul><li>Task A</li><li>Task B</li></ul></li><li><strong>Links</strong><ul><li>Commit</li></ul></li><li><strong>Closed</strong></li></ol>');
+    assertValidMarkdownLists(html);
+  }
+});
+
+test("renderMarkdown keeps loose ordered lists together", () => {
+  const html = render.renderMarkdown("\n1. First\n\n\n2. Second\n\n3. Third\n\n");
+  assert.equal(html, "<ol><li>First</li><li>Second</li><li>Third</li></ol>");
+  assertValidMarkdownLists(html);
+});
+
+test("renderMarkdown preserves ordered starts, skips, repeats and backwards numbers", () => {
+  const html = render.renderMarkdown("3. Third\n4. Fourth\n8. Eighth\n8. Again\n2. Second\n3. Third");
+  assert.equal(html, '<ol start="3"><li>Third</li><li>Fourth</li><li value="8">Eighth</li><li value="8">Again</li><li value="2">Second</li><li>Third</li></ol>');
+  assertValidMarkdownLists(html);
+});
+
+test("renderMarkdown preserves numbers across code, paragraphs, tables and headings", () => {
+  for (const [separator, expected] of [
+    ["```js\nconst x = '<script>';\n```", /<pre><code>const x = &#39;&lt;script&gt;&#39;;<\/code><\/pre>/],
+    ["A paragraph", /<p>A paragraph<\/p>/],
+    ["| A | B |\n| --- | --- |\n| x | y |", /<table class="md-table">/],
+    ["## Heading", /<h3 class="md-h">Heading<\/h3>/],
+  ]) {
+    const html = render.renderMarkdown(`1. First\n\n${separator}\n\n2. Second\n3. Third`);
+    assert.match(html, expected);
+    assert.match(html, /<ol><li>First<\/li><\/ol>/);
+    assert.ok(html.endsWith('<ol start="2"><li>Second</li><li>Third</li></ol>'), html);
+    assertValidMarkdownLists(html);
+  }
+});
+
+test("renderMarkdown supports ordered lists inside unordered lists", () => {
+  const html = render.renderMarkdown("- Parent\n  3. Third\n  4. Fourth\n- Next");
+  assert.equal(html, '<ul><li>Parent<ol start="3"><li>Third</li><li>Fourth</li></ol></li><li>Next</li></ul>');
+  assertValidMarkdownLists(html);
+});
+
+test("renderMarkdown supports ordered lists inside ordered lists and multiple levels", () => {
+  const html = render.renderMarkdown("1. Parent\n  1. Child\n    - Leaf\n      5. Deep\n      7. Skip\n  2. Child two\n2. Next");
+  assert.equal(html, '<ol><li>Parent<ol><li>Child<ul><li>Leaf<ol start="5"><li>Deep</li><li value="7">Skip</li></ol></li></ul></li><li>Child two</li></ol></li><li>Next</li></ol>');
+  assertValidMarkdownLists(html);
+});
+
+test("renderMarkdown closes nested lists before other blocks and on type changes", () => {
+  for (const source of [
+    "- Parent\n  - Child\n  3. Changed\n- Next",
+    "1. Parent\n- Child\n  - Leaf\n\nParagraph",
+    "1. Parent\n  2. Child\n```txt\ncode\n```\n2. Next",
+    "- Parent\n  - Child\n\n## Heading",
+    "- Parent\n  - Child\n\n| H |\n| --- |\n| V |",
+  ]) assertValidMarkdownLists(render.renderMarkdown(source));
+});
+
+test("renderMarkdown list content stays escaped and retains inline links", () => {
+  const html = render.renderMarkdown('3. <img src=x onerror=alert(1)>\n  - [bad](javascript:alert(2))\n4. [docs](https://example.com) and `src/main.js:12`\n5. **Bold** and *italic*');
+  assert.doesNotMatch(html, /<img|javascript:/);
+  assert.match(html, /&lt;img src=x onerror=alert\(1\)&gt;/);
+  assert.match(html, /class="ext-link" href="https:\/\/example.com"/);
+  assert.match(html, /data-file-path="src\/main.js" data-file-line="12"/);
+  assert.match(html, /<strong>Bold<\/strong> and <em>italic<\/em>/);
+  assertValidMarkdownLists(html);
+});
+
+test("renderMarkdown emits only bounded integer list attributes", () => {
+  const html = render.renderMarkdown("0003. Third\n0. Zero\n99999999999999999999999999999999. Huge");
+  assert.match(html, /^<ol start="3">/);
+  for (const match of html.matchAll(/(?:start|value)="([^"]*)"/g)) {
+    assert.match(match[1], /^\d+$/);
+    assert.ok(Number.isSafeInteger(Number(match[1])));
+  }
+  assertValidMarkdownLists(html);
+});
+
 test("renderMarkdown converts Windows and relative file:line references to clickable buttons", () => {
   const html = render.renderMarkdown(
     "Смотри C:/workspace/project/gateway/server.py:42 и `vscode-ext/extension.js:15` и https://example.com/a:1 и [клик](x/y.js:7)"
