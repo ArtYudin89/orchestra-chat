@@ -14,12 +14,12 @@ from .environment import child_environment
 from .locks import KIMI_PROVIDER, kimi_busy
 
 
-SUPPORTED = {"antigravity", "codex", "claude", "kimi", "qwen", "factory", "glm-zai"}
+SUPPORTED = {"antigravity", "codex", "claude", "kimi", "qwen", "factory", "glm-zai", "workmate"}
 PROTOCOLS = {"antigravity": "acp", "codex": "app-server", "cc": "ndjson",
              "kimi": "acp", "qwen": "ndjson", "droid": "ndjson"}
 LABELS = {"antigravity": "Antigravity", "codex": "Codex", "claude": "Claude",
           "kimi": "Kimi", "qwen": "Qwen", "factory": "Factory Droid",
-          "glm-zai": "GLM (z.ai)", "copilot": "Copilot", "gemini": "Gemini", "alice": "Alice"}
+          "glm-zai": "GLM (z.ai)", "workmate": "1С:Напарник", "copilot": "Copilot", "gemini": "Gemini", "alice": "Alice"}
 CLAUDE_ALIASES = {family: f"claude-{family}-5-5" for family in ("opus", "sonnet", "haiku")}
 CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 CODEX_VERSION_RE = re.compile(r"\d+")
@@ -106,6 +106,7 @@ PERMISSION_MODES = {
     },
     "factory": DROID_PERMISSION_MODES,
     "glm-zai": DROID_PERMISSION_MODES,
+    "workmate": DROID_PERMISSION_MODES,
 }
 PLAN_PERMISSION_MODE = ("План (только чтение)", "Исполнитель анализирует и составляет план в режиме чтения.")
 _PEER_IMPORT_LOCK = threading.Lock()
@@ -117,7 +118,7 @@ def permission_modes(provider):
 
 
 def client_name(provider):
-    return {"claude": "cc", "factory": "droid", "glm-zai": "droid"}.get(provider, provider)
+    return {"claude": "cc", "factory": "droid", "glm-zai": "droid", "workmate": "droid"}.get(provider, provider)
 
 
 def read_object(path):

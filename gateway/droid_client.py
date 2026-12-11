@@ -3,7 +3,7 @@ import os
 from pathlib import Path
 import tempfile
 
-from . import catalog, ndjson_client
+from . import catalog, ndjson_client, workmate_proxy
 from .process import ClientError
 
 
@@ -79,6 +79,13 @@ def glm_settings(model):
     return settings, model
 
 
+def workmate_settings(model, environ=None):
+    proxy = workmate_proxy.get_shared_proxy(environ=environ)
+    return workmate_proxy.build_workmate_droid_settings(
+        proxy.base_url, proxy.local_token, model_override=model or None
+    )
+
+
 def run(command, env, session, turn, prompt):
     model, settings = session["model"], None
     try:
@@ -87,6 +94,13 @@ def run(command, env, session, turn, prompt):
                 settings, model = glm_settings(model)
             except (OSError, ValueError, RuntimeError, AttributeError):
                 raise ClientError("Не удалось подготовить настройки Droid для glm-zai.") from None
+        elif session["provider"] == "workmate":
+            try:
+                settings, model = workmate_settings(model, environ=env)
+            except workmate_proxy.WorkmateConfigError as exc:
+                raise ClientError(str(exc)) from None
+            except (OSError, ValueError, RuntimeError, AttributeError):
+                raise ClientError("Не удалось подготовить локальный прокси Droid для 1С:Напарника.") from None
         ndjson_client.run(command_line(command, session, model, settings), env, session, turn, prompt,
                           DroidStream(turn))
     finally:

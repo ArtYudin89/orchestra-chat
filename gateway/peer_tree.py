@@ -14,7 +14,7 @@ EMPTY_LINK = dict(parent_gateway_id="", parent_native_key="", parent_title="", l
 
 
 def native_provider(provider):
-    return "droid" if provider in ("factory", "glm-zai") else provider
+    return "droid" if provider in ("factory", "glm-zai", "workmate") else provider
 
 
 def native_key(provider, native_id):

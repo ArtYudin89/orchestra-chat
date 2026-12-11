@@ -18,6 +18,7 @@
     qwen: "Qwen",
     factory: "Factory Droid",
     "glm-zai": "GLM (z.ai)",
+    workmate: "1С:Напарник",
     droid: "Droid",
     zai: "z.ai (GLM)",
     google: "Google",
@@ -67,7 +68,7 @@
     return `${model} · ${effort}`;
   }
 
-  const nativeProvider = (provider) => ["factory", "glm-zai"].includes(provider) ? "droid" : provider;
+  const nativeProvider = (provider) => ["factory", "glm-zai", "workmate"].includes(provider) ? "droid" : provider;
   const nativeKey = (provider, id) => id && provider ? `native:${nativeProvider(provider)}:${id}` : "";
   function parentKey(value) {
     const key = (value || "").replace(/^native:/, "");

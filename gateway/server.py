@@ -16,7 +16,7 @@ import time
 from urllib.parse import parse_qs, urlsplit
 
 from . import VERSION
-from . import standalone, worktree
+from . import standalone, workmate_proxy, worktree
 from .catalog import Catalog, Quotas, integration_environment
 from .design_mode import ARTIFACT_ID, DesignMode
 from .history import HISTORY_LIMIT
@@ -189,6 +189,7 @@ class Gateway:
                 except Exception as exc:
                     self.log_error("Сбой остановки CLI", exc)
             self.quotas.close()
+            workmate_proxy.shutdown_shared_proxy()
         finally:
             self.store.close()
             self.state_lock.release("gateway", self.instance)

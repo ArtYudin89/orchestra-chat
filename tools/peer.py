@@ -81,8 +81,17 @@ ALIASES = {
     "factory": "droid",
     "glm": "droid",
     "glm-zai": "droid",
+    "workmate": "droid",
+    "naparnik": "droid",
+    "1c-workmate": "droid",
 }
-PROFILE_ALIASES = {"glm": "glm-zai", "glm-zai": "glm-zai"}
+PROFILE_ALIASES = {
+    "glm": "glm-zai",
+    "glm-zai": "glm-zai",
+    "workmate": "workmate",
+    "naparnik": "workmate",
+    "1c-workmate": "workmate",
+}
 
 ARGV_LIMIT = 20000  # длиннее — задание файлом: предел командной строки Windows 32 767 знаков
 AGY_ARGV_LIMIT = ARGV_LIMIT
@@ -1317,6 +1326,7 @@ class RunSpec:
     output_mode: str = "stdout"  # "file" (CLI пишет в out) | "stdout" | "agy_json" | "agy_acp"
     cleanup_files: Tuple[Path, ...] = ()
     resolved_model: Optional[str] = None
+    cleanup_callbacks: Tuple[Callable[[], None], ...] = ()
 
 
 def build_claude_run(a, prompt: str, out: Path) -> RunSpec:
@@ -1416,11 +1426,28 @@ def build_qwen_run(a, prompt: str, out: Path) -> RunSpec:
     return RunSpec(cmd=cmd, stdin_text=None, output_mode="stdout", resolved_model=model)
 
 
+def build_workmate_run_settings(model_override: Optional[str] = None) -> Tuple[Path, str, Callable[[], None]]:
+    """Запускает локальный OpenAI-прокси для 1С:Напарника и собирает временный settings JSON для Droid."""
+    from gateway import workmate_proxy
+
+    workmate_proxy.load_api_key()
+    proxy = workmate_proxy.WorkmateProxyServer().start()
+    try:
+        cfg_path, droid_model_id = workmate_proxy.build_workmate_droid_settings(
+            proxy.base_url, proxy.local_token, model_override=model_override, prefix="peer-workmate-settings-"
+        )
+    except Exception:
+        proxy.close()
+        raise
+    return cfg_path, droid_model_id, proxy.close
+
+
 def build_droid_run(a, prompt: str, out: Path) -> RunSpec:
     exe = droid_exe()
     if not exe:
         raise RuntimeError("Factory Droid CLI (droid.exe) не найден")
     cleanup: List[Path] = []
+    callbacks: List[Callable[[], None]] = []
     settings_file = a.settings
     model = a.model
     if a.profile == "glm-zai":
@@ -1428,12 +1455,18 @@ def build_droid_run(a, prompt: str, out: Path) -> RunSpec:
         cleanup.append(tmp_cfg)
         settings_file = str(tmp_cfg)
         model = glm_model
+    elif a.profile == "workmate":
+        tmp_cfg, wm_model, close_proxy = build_workmate_run_settings(model_override=a.model)
+        cleanup.append(tmp_cfg)
+        callbacks.append(close_proxy)
+        settings_file = str(tmp_cfg)
+        model = wm_model
     else:
         if not model:
             model = Registry().items["factory"]["defaults"]["model"]
         family = model.lower().removeprefix("custom:")
-        if family.startswith(("claude", "anthropic-latest-", "gpt", "openai-latest-", "kimi", "qwen", "gemini", "glm")) or family == "auto":
-            raise RuntimeError("Для этой модели выберите её подписку. Для GLM используйте --to glm.")
+        if family.startswith(("claude", "anthropic-latest-", "gpt", "openai-latest-", "kimi", "qwen", "gemini", "glm", "1c-workmate", "workmate")) or family == "auto":
+            raise RuntimeError("Для этой модели выберите её подписку. Для GLM используйте --to glm, для 1С:Напарника — --to workmate.")
     prompt_tmp = out.with_suffix(".droid.prompt.md")
     prompt_tmp.write_text(prompt, encoding="utf-8")
     cleanup.append(prompt_tmp)
@@ -1450,7 +1483,8 @@ def build_droid_run(a, prompt: str, out: Path) -> RunSpec:
         cmd += ["-s", a.resume]
     cmd += ["-f", str(prompt_tmp)]
     return RunSpec(cmd=cmd, stdin_text=None, output_mode="stdout",
-                   cleanup_files=tuple(cleanup), resolved_model=model)
+                   cleanup_files=tuple(cleanup), resolved_model=model,
+                   cleanup_callbacks=tuple(callbacks))
 
 
 # --- реестр драйверов (единая точка расширения для новых CLI) ------------------------------
@@ -1532,8 +1566,10 @@ def cmd_drivers(_a) -> int:
             fams = ", ".join(f"{k}={resolve_codex_model(k)}" for k in ("terra", "sol", "astra"))
             extra = f" · семейства: {fams}"
         elif name == "droid":
+            from gateway import workmate_proxy
             glm_ok = "glm-zai готов" if CLINE_SECRETS.is_file() else "нет secrets.json для glm-zai"
-            extra = f" · агрегатор ({glm_ok})"
+            wm_ok = "workmate готов" if workmate_proxy.has_api_key() else "нет ключа для workmate"
+            extra = f" · агрегатор ({glm_ok}; {wm_ok})"
         exe_txt = " ".join(cmd) if cmd else "НЕ НАЙДЕН"
         print(f"  - {name:<12} ({drv.display:<11}): {exe_txt} · Пульт: {pult_state}{extra}{busy_txt}")
     return 0
@@ -1584,7 +1620,7 @@ def cmd_run(a) -> int:
         "parent_provider": caller if caller in DRIVERS else "",
         "parent_native_id": parent_native_id,
         "child_provider": target,
-        "child_profile": a.profile or ("glm-zai" if raw_to in ("glm", "glm-zai") else target),
+        "child_profile": a.profile or PROFILE_ALIASES.get(raw_to, target),
         "child_native_id": (a.resume or "").strip(),
         "mode": a.mode,
         "title": extract_task_title(task),
@@ -1664,6 +1700,11 @@ def cmd_run(a) -> int:
                 tmp_path.unlink(missing_ok=True)
             except OSError:
                 pass
+        for cb in spec.cleanup_callbacks:
+            try:
+                cb()
+            except Exception:
+                pass
 
 
 def main() -> int:
@@ -1684,14 +1725,14 @@ def main() -> int:
     h.add_argument("--max-chars", type=int, default=12000)
 
     r = sub.add_parser("run", help="запустить другую модель без окна")
-    r.add_argument("--to", required=True, choices=tuple(list(DRIVERS.keys()) + ["glm", "glm-zai", "factory", "agy"]))
+    r.add_argument("--to", required=True, choices=tuple(list(DRIVERS.keys()) + ["glm", "glm-zai", "workmate", "naparnik", "1c-workmate", "factory", "agy"]))
     r.add_argument("--prompt-file", required=True)
     r.add_argument("--user-request-file", help="исходная формулировка пользователя для чистого review без искажения автором")
     r.add_argument("--mode", choices=("review", "task", "consult"), default="review")
     r.add_argument("--dir", default=os.getcwd())
     r.add_argument("--effort", help="claude/codex/antigravity/droid: low|medium|high|xhigh|max")
     r.add_argument("--model", help="точный ID или семейство (codex: terra|sol|astra; agy: neon|carbon|hydrogen)")
-    r.add_argument("--profile", choices=("glm-zai",), help="профиль агрегатора droid (например glm-zai)")
+    r.add_argument("--profile", choices=("glm-zai", "workmate"), help="профиль агрегатора droid (например glm-zai, workmate)")
     r.add_argument("--settings", help="дополнительный файл настроек для droid exec")
     r.add_argument("--resume", metavar="ID", help="продолжить прошлую сессию/поток по ID")
     r.add_argument("--add-dir", action="append", default=[], help="дополнительная папка для kimi/qwen")

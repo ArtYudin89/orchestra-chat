@@ -2685,7 +2685,7 @@ class GatewayTests(unittest.TestCase):
         (kimi / "native.lock").write_text(json.dumps({"pid": os.getpid()}), encoding="utf-8")
         models = {item["provider"]: item for item in self.api("GET", "/api/models")[1]["models"]}
         self.assertEqual({name for name, item in models.items() if item["supported"]},
-                         {"antigravity", "codex", "claude", "kimi", "qwen", "factory", "glm-zai"})
+                         {"antigravity", "codex", "claude", "kimi", "qwen", "factory", "glm-zai", "workmate"})
         self.assertTrue(models["codex"]["pult_key"])
         self.assertIn({"id": "gpt-test-sol", "efforts": ["ultra"]}, models["codex"]["models"])
         self.assertTrue(models["kimi"]["busy"])
@@ -2814,7 +2814,7 @@ with patch("socket.socket.connect", side_effect=AssertionError("network during s
             reg = standalone.Registry(source)
             model = reg.items["qwen"]["defaults"]["model"]
             self.assertEqual(standalone.native_model_id("qwen", model), "qwen4-max")
-            self.assertEqual(len(reg.items), 7)
+            self.assertEqual(len(reg.items), 8)
         saved = self.local / "orchestra/global-usage.json"
         saved.parent.mkdir(parents=True, exist_ok=True)
         stamp = iso(time.time() - 1000)

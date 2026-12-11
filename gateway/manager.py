@@ -33,7 +33,7 @@ REROUTE_POLL = 20
 REROUTE_WAIT = 4 * 3600
 DEFAULT_AUTOSLEEP_SEC = 600
 PRINT_CLIENTS = {"claude": claude_client.run, "codex": codex_client.run, "qwen": qwen_client.run,
-                 "factory": droid_client.run, "glm-zai": droid_client.run}
+                 "factory": droid_client.run, "glm-zai": droid_client.run, "workmate": droid_client.run}
 
 COMPACT_PROVIDERS = {"antigravity", "claude", "kimi"}
 
@@ -362,7 +362,7 @@ class Manager:
         return {"provider": provider, "cwd": cwd, **fields}
 
     def validate_subscription_model(self, provider, model, effort):
-        if provider in ("factory", "glm-zai", "antigravity"):
+        if provider in ("factory", "glm-zai", "workmate", "antigravity"):
             manifest = self.catalog.registry.items[provider]
             models, _ = self.catalog.model_options(provider, manifest)
             if model not in models:
@@ -632,7 +632,8 @@ class Manager:
             item = {**item, **self.store.redactor.value(current)}
             with self.store.changed:
                 known_glm = self.store.find_native("glm-zai", native_id)
-            source_profile = "glm-zai" if known_glm else item["profile"]
+                known_workmate = None if known_glm else self.store.find_native("workmate", native_id)
+            source_profile = "glm-zai" if known_glm else ("workmate" if known_workmate else item["profile"])
         target = target or source_profile
         resume = target == source_profile and not ide_session
         if target not in SUPPORTED:

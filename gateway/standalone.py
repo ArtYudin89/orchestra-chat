@@ -26,7 +26,8 @@ def cli_command(client, home=None, env=None):
     """Return an argv prefix suitable for spawning without a shell."""
     env = os.environ if env is None else env
     home = Path(home) if home is not None else Path.home()
-    client = {"cc": "claude", "agy": "antigravity", "factory": "droid", "glm-zai": "droid"}.get(client, client)
+    client = {"cc": "claude", "agy": "antigravity", "factory": "droid", "glm-zai": "droid",
+              "workmate": "droid"}.get(client, client)
     names = {"claude": ("claude", "cc"), "antigravity": ("agy", "antigravity"),
              "codex": ("codex",), "kimi": ("kimi",), "qwen": ("qwen",), "droid": ("droid",)}
     if client not in names:
@@ -103,6 +104,7 @@ def _builtins():
         "factory": _manifest("droid", "factory", "deepseek-v4.1-flash", "high",
                              dict.fromkeys(("deepseek-v4.1-flash", "minimax-m3") + claude, full)),
         "glm-zai": _manifest("droid", "zai", "glm-5.4", "", {"glm-5.4": ()}),
+        "workmate": _manifest("droid", "workmate", "1c-workmate", "", {"1c-workmate": ()}),
     }
 
 

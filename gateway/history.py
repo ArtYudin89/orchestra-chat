@@ -24,6 +24,7 @@ MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:-]{0,159}\Z")
 EFFORTS = {"none", "off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"}
 AGY_VARIANT = re.compile(r"(gemini-4-(?:neon|carbon|hydrogen)|claude-(?:opus|sonnet)-5-5)-(low|medium|high|xhigh)\Z")
 ZAI_MODEL = re.compile(r"custom:(glm-[a-z0-9.]+)(?:-zai-\d+)?\Z", re.IGNORECASE)
+WORKMATE_MODEL = re.compile(r"custom:(?:1c-workmate|([a-z0-9._-]+)-workmate)(?:-\d+)?\Z", re.IGNORECASE)
 SETTINGS_SCAN_BYTES = 2 * 1024 * 1024
 HISTORY_LIMIT = 300
 IMPORT_LIMIT = 100
@@ -171,6 +172,10 @@ def history_settings(provider, path):
         zai = ZAI_MODEL.fullmatch(model)
         if zai:
             profile, model = "glm-zai", zai[1].lower()
+        else:
+            wm = WORKMATE_MODEL.fullmatch(model)
+            if wm:
+                profile, model = "workmate", (wm[1].lower() if wm[1] else "1c-workmate")
     return {"profile": profile, "model": model,
             "effort": effort if isinstance(effort, str) and (effort == "" or effort in EFFORTS) else None}
 
