@@ -183,8 +183,7 @@ class UsageCollector:
         pass
 
 
-def _external_modules():
-    configured = os.environ.get("ORCH_PULT_DIR")
+def external_modules(configured):
     if not configured:
         return None
     directory = Path(configured).resolve()
@@ -196,14 +195,18 @@ def _external_modules():
         participants, usage = (importlib.import_module(name) for name in names)
         if any(Path(mod.__file__).resolve().parent != directory for mod in (participants, usage)):
             return None
-        return (participants.Registry, participants.cli_command, participants.native_model_id,
-                usage.UsageCollector, usage.MANUAL_SECONDS)
+        if (all(hasattr(participants, attr) for attr in ("Registry", "cli_command", "native_model_id"))
+                and all(hasattr(usage, attr) for attr in ("UsageCollector", "MANUAL_SECONDS"))):
+            return participants, usage
+        return None
     except (ImportError, AttributeError, OSError, ValueError):
         return None
     finally:
         sys.path.remove(str(directory))
 
 
-_external = _external_modules()
+_external = external_modules(os.environ.get("ORCH_PULT_DIR"))
 if _external:
-    Registry, cli_command, native_model_id, UsageCollector, MANUAL_SECONDS = _external
+    _participants, _usage = _external
+    Registry, cli_command, native_model_id = _participants.Registry, _participants.cli_command, _participants.native_model_id
+    UsageCollector, MANUAL_SECONDS = _usage.UsageCollector, _usage.MANUAL_SECONDS

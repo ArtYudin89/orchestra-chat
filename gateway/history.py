@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 from urllib.request import url2pathname
 
 from . import catalog
-from .peer_tree import EMPTY_LINK, TASK_KEY, PeerTree, cwd_key, epoch, native_key, native_provider
+from .peer_tree import EMPTY_LINK, TASK_KEY, PeerTree, ancestry, cwd_key, epoch, native_key, native_provider, node_key
 from .store import ApiError, project_id
 
 
@@ -192,28 +192,29 @@ def timestamp(value, fallback):
 def agy_metadata(peer, native_id):
     # A read-only WAL database may be inaccessible when SQLite cannot open
     # its shared-memory file. Fall back to the last checkpoint in that case.
-    db = getattr(peer, "AGY_SUMMARIES_DB", None)
-    if db is None or not db.is_file():
-        return "", ""
-    for suffix in ("?mode=ro", "?mode=ro&immutable=1"):
-        try:
-            with closing(sqlite3.connect(db.as_uri() + suffix, uri=True, timeout=0)) as con:
-                row = con.execute("SELECT title, workspace_uris FROM conversation_summaries"
-                                  " WHERE conversation_id=?", (native_id,)).fetchone()
-            if not row:
-                return "", ""
-            title, workspace = row
-            try:
-                urls = json.loads(workspace)
-                workspace = urls[0] if isinstance(urls, list) and urls else ""
-            except (ValueError, TypeError):
-                pass
-            uri = urlsplit(workspace or "")
-            if uri.scheme == "file" and uri.netloc in ("", "localhost"):
-                return title, url2pathname(uri.path)
-            return title, ""
-        except (OSError, sqlite3.Error):
+    dbs = peer.agy_summaries_dbs() if hasattr(peer, "agy_summaries_dbs") else [getattr(peer, "AGY_SUMMARIES_DB", None)]
+    for db in dbs:
+        if db is None or not db.is_file():
             continue
+        for suffix in ("?mode=ro", "?mode=ro&immutable=1"):
+            try:
+                with closing(sqlite3.connect(db.as_uri() + suffix, uri=True, timeout=0)) as con:
+                    row = con.execute("SELECT title, workspace_uris FROM conversation_summaries"
+                                      " WHERE conversation_id=?", (native_id,)).fetchone()
+                if not row:
+                    break
+                title, workspace = row
+                try:
+                    urls = json.loads(workspace)
+                    workspace = urls[0] if isinstance(urls, list) and urls else ""
+                except (ValueError, TypeError):
+                    pass
+                uri = urlsplit(workspace or "")
+                if uri.scheme == "file" and uri.netloc in ("", "localhost"):
+                    return title, url2pathname(uri.path)
+                return title, ""
+            except (OSError, sqlite3.Error):
+                continue
     return "", ""
 
 
@@ -358,6 +359,13 @@ class History:
             sidecar = path.parents[2] / "state.json" if provider == "kimi" else path.with_suffix(".settings.json")
             if sidecar.is_file():
                 signature += (sidecar.stat().st_mtime_ns,)
+        elif provider == "antigravity" and path.name == "transcript.jsonl":
+            try:
+                full_stat = path.with_name("transcript_full.jsonl").stat()
+            except OSError:
+                full_stat = None
+            if full_stat is not None:
+                signature += (full_stat.st_mtime_ns, full_stat.st_size)
         key = provider, path
         cached = self.metadata.get(key)
         if cached and cached[0] == signature:
@@ -443,7 +451,9 @@ class History:
         statuses = {key: self.live_status(run) for key, run in runs.items()}
         index, indexing = self.tree_index("working" in statuses.values())
         tree = self.tree(index, runs, statuses)
-        return self.redactor.value(tree.page(cwd, provider, q, limit)), indexing
+        with self.store.changed:
+            placed = self.store.chat_layout()['placements']
+        return self.redactor.value(tree.page(cwd, provider, q, limit, placed)), indexing
 
     def search_page(self, index, cwd, q, limit, excluded, offset):
         scope = {cwd_key(path) for path in (cwd or ())}
@@ -507,8 +517,17 @@ class History:
                 # Imported native chats and gateway rows share one ancestry, including cycle cuts.
                 row.update({key: node[key] for key in EMPTY_LINK}, parent_session_id=node["parent_gateway_id"])
         scope = {cwd_key(path) for path in ([cwd] if isinstance(cwd, str) else (cwd or ()))}
-        return self.redactor.value([row for row in tree.active if (not scope or cwd_key(row["cwd"]) in scope)
-                                    and (project is None or project_id(row["cwd"]) == project)])
+        def in_scope(row):
+            folder = row.get("project_cwd") or row["cwd"]
+            return (not scope or cwd_key(folder) in scope) and (project is None or project_id(folder) == project)
+
+        selected = {row["id"] for row in sessions if in_scope(row)}
+        def visible(row):
+            return in_scope(row) or any(
+                key in selected or (key in tree.nodes and in_scope(tree.nodes[key]))
+                for key in ancestry(tree.parents.get(node_key(row)), tree.parents))
+
+        return self.redactor.value([row for row in tree.active if visible(row)])
 
     def lookup(self, provider, native_id):
         if provider not in PROVIDERS or not isinstance(native_id, str) or not NATIVE_ID.fullmatch(native_id):

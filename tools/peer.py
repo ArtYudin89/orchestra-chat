@@ -281,16 +281,31 @@ def droid_exe() -> Optional[str]:
 
 # --- авторазрешение свежих семейств моделей из локального кэша -----------------------------
 
+_CODEX_AUTO_LATEST_RE = re.compile(r"^gpt-\d+(?:\.\d+)*-(sol|astra)$", re.I)
+
+
 def _version_tuple(slug: str) -> Tuple[int, ...]:
     nums = [int(x) for x in _VERSION_RE.findall(slug)]
     return tuple(nums) if nums else (0,)
 
 
+def _codex_family_from_model(requested: Optional[str]) -> Tuple[Optional[str], Optional[Tuple[int, ...]]]:
+    if not requested:
+        return None, None
+    key = requested.strip().lower()
+    if key in CODEX_FAMILY_FALLBACKS:
+        return key, None
+    m = _CODEX_AUTO_LATEST_RE.fullmatch(key)
+    if m:
+        return m.group(1).lower(), _version_tuple(key)
+    return None, None
+
+
 def resolve_codex_model(requested: Optional[str], cache_path: Optional[Path] = None) -> Optional[str]:
     if not requested:
         return None
-    key = requested.strip().lower()
-    if key not in CODEX_FAMILY_FALLBACKS:
+    family, exact_ver = _codex_family_from_model(requested)
+    if not family:
         return requested
     path = cache_path or CODEX_MODELS_CACHE
     try:
@@ -298,20 +313,28 @@ def resolve_codex_model(requested: Optional[str], cache_path: Optional[Path] = N
         models = data.get("models") if isinstance(data, dict) else []
     except (OSError, ValueError):
         models = []
-    suffix = "-" + key
+    suffix = "-" + family
     matches = []
     for item in models or []:
         if not isinstance(item, dict) or item.get("visibility") == "hide":
             continue
         slug = item.get("slug")
         if isinstance(slug, str) and slug.lower().endswith(suffix) and "preview" not in slug.lower():
+            if family in ("sol", "astra") and not _CODEX_AUTO_LATEST_RE.fullmatch(slug):
+                continue
             prio = item.get("priority")
             prio_val = prio if isinstance(prio, (int, float)) else 9999
             matches.append((_version_tuple(slug), -prio_val, slug))
     if matches:
         matches.sort(reverse=True)
-        return matches[0][2]
-    return CODEX_FAMILY_FALLBACKS[key]
+        best = matches[0][2]
+        if exact_ver is None or _version_tuple(best) >= exact_ver:
+            return best
+        return requested
+    fallback = CODEX_FAMILY_FALLBACKS[family]
+    if exact_ver is not None and _version_tuple(fallback) < exact_ver:
+        return requested
+    return fallback
 
 
 def resolve_agy_family(requested: Optional[str], available: List[str]) -> Optional[str]:
@@ -1308,7 +1331,7 @@ def build_claude_run(a, prompt: str, out: Path) -> RunSpec:
 
 
 def build_codex_run(a, prompt: str, out: Path) -> RunSpec:
-    model = resolve_codex_model(a.model)
+    model = resolve_codex_model(a.model if (a.model or a.resume) else "sol")
     if a.resume:
         cmd = [*(cli_command("codex") or ["codex"]), "exec", "resume", "--skip-git-repo-check", "-o", str(out),
                "-c", f'approval_policy="{a.approval}"']

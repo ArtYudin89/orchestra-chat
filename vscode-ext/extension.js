@@ -7,7 +7,7 @@ const path = require("path");
 const os = require("os");
 const { spawn, spawnSync } = require("child_process");
 const { createSseParser, createSseCursor } = require("./ui/bridge.js");
-const { attentionDismissed } = require("./ui/render.js");
+const { attentionDismissed, chatStatus } = require("./ui/render.js");
 
 let vscode = null;
 try {
@@ -28,6 +28,8 @@ const ALLOWED_MSG_TYPES = new Set([
   "get_editor_context",
   "pick_files",
   "open_in_tab",
+  "tab_session",
+  "tabs_mode",
   "restart_gateway",
   "status_bar",
   "notifyAttention",
@@ -35,13 +37,20 @@ const ALLOWED_MSG_TYPES = new Set([
   "save_pasted_image",
 ]);
 const SAFE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const HISTORY_TAB_RE = /^native:(?:codex|claude|antigravity|kimi|qwen|droid):[A-Za-z0-9._-]{4,128}$/;
+const SESSION_TAB_TYPE = "pultOrch.sessionTab";
+const TAB_STATUSES = new Set(["", "idle", "starting", "working", "running", "awaiting_permission",
+  "waiting", "permission", "approval", "error", "stopped"]);
+const SESSION_DETAIL_PATH = /^(?:\/api\/hosts\/([A-Za-z0-9_-]+))?\/api\/sessions\/([A-Za-z0-9_-]+)(?:\?|$)/;
 const TASK_KEY = /^(?:[A-Z]{2,10}|[A-Z0-9]{1,6})-[0-9]{1,6}$/;
 const NOTICE_SECRET = /\b(?:bearer\s+[a-z0-9._~-]{8,}|(?:sk-|gh[pousr]_)[a-z0-9_-]{8,}|[a-f0-9]{64})\b|(?:password|api[_-]?key|token)\s*[:=]\s*\S+/gi;
 const MAX_DIFF_CHARS = 2 * 1024 * 1024;
 const MAX_BODY_CHARS = 2 * 1024 * 1024;
 const REMOTE_ROUTES = {
-  GET: /^(?:health|models|projects(?:\/git)?|search|quotas|history|sessions|events)$/,
-  POST: /^(?:sessions(?:\/dismiss-errors)?|route|races|quotas\/refresh)$/,
+  GET: /^(?:health|models|settings|chat-layout|projects(?:\/git)?|search|quotas|history|sessions|events)$/,
+  POST: /^(?:sessions(?:\/dismiss-errors)?|route|races|quotas\/refresh|chat-groups)$/,
+  PATCH: /^(?:settings|chat-layout|chat-groups\/g_[a-f0-9]{32})$/,
+  DELETE: /^chat-groups\/g_[a-f0-9]{32}$/,
 };
 const REMOTE_HISTORY = /^history\/[a-z][a-z0-9-]{0,31}\/[A-Za-z0-9_.@-]{1,240}(\/open)?$/;
 const REMOTE_SESSION = /^sessions\/s_[a-f0-9]{32}(?:\/(.*))?$/;
@@ -64,7 +73,7 @@ function remoteRouteAllowed(method, route) {
   if (action === undefined) return ["GET", "PATCH", "DELETE"].includes(method);
   if (method === "GET") return ["stream", "diff"].includes(action);
   if (method === "DELETE") return /^queue\/q_(?:reroute_t_)?[a-f0-9]{16,32}$/.test(action);
-  return method === "POST" && /^(?:trash|restore|sleep|messages|handoff|permission|interrupt|diff\/comment|worktree\/remove|queue\/q_(?:reroute_t_)?[a-f0-9]{16,32}\/send-now)$/.test(action);
+  return method === "POST" && /^(?:trash|restore|sleep|messages|handoff|review|permission|interrupt|diff\/comment|worktree\/remove|queue\/q_(?:reroute_t_)?[a-f0-9]{16,32}\/send-now)$/.test(action);
 }
 
 function validateApiPath(apiPath, method) {
@@ -119,6 +128,19 @@ function isAllowedTaskUrl(url, baseUrl) {
   if (!base || typeof url !== "string" || /\s/.test(url)) return false;
   const prefix = base + "/#t=";
   return url.startsWith(prefix) && TASK_KEY.test(url.slice(prefix.length));
+}
+
+function tabTarget({ sessionId = "", historyKey = "", title = "", hostId = "", hasDraft = false, status = "" } = {}) {
+  if (typeof sessionId !== "string" || (sessionId && !SAFE_ID_RE.test(sessionId)) ||
+      typeof historyKey !== "string" || (historyKey && !HISTORY_TAB_RE.test(historyKey)) ||
+      typeof title !== "string") {
+    throw new Error("Некорректный идентификатор вкладки чата.");
+  }
+  if (!TAB_STATUSES.has(status)) throw new Error("Некорректное состояние вкладки чата.");
+  const cleanTitle = title.slice(0, 600).replace(/[\x00-\x1f\x7f]/g, " ")
+    .replace(NOTICE_SECRET, "[REDACTED]").trim().slice(0, 100);
+  return { sessionId, historyKey, title: cleanTitle, hostId: validateRemoteHost(hostId), status,
+    ...(!sessionId && !historyKey && hasDraft === true ? { hasDraft: true } : {}) };
 }
 
 function validateWebviewMessage(msg, taskTrackerUrl = "") {
@@ -223,12 +245,26 @@ function validateWebviewMessage(msg, taskTrackerUrl = "") {
     return { type: msg.type, reqId: String(msg.reqId || ""), payload: { beforeText, afterText, title } };
   }
 
-  if (msg.type === "open_in_tab") {
-    const sessionId = payload.sessionId ? String(payload.sessionId) : "";
-    if (sessionId && !SAFE_ID_RE.test(sessionId)) {
-      throw new Error("Некорректный идентификатор сессии.");
+  if (msg.type === "open_in_tab" || msg.type === "tab_session") {
+    const target = tabTarget(payload);
+    if (msg.type === "tab_session") {
+      const { statusEventId, statusEpoch } = payload;
+      if (statusEventId !== undefined && (!Number.isSafeInteger(statusEventId) || statusEventId < 0)) {
+        throw new Error("Некорректный идентификатор события вкладки чата.");
+      }
+      if (statusEpoch !== undefined && (typeof statusEpoch !== "string" || !SAFE_ID_RE.test(statusEpoch))) {
+        throw new Error("Некорректный epoch вкладки чата.");
+      }
+      Object.assign(target, { statusEventId, statusEpoch });
     }
-    return { type: msg.type, reqId: String(msg.reqId || ""), payload: { sessionId, hostId: validateRemoteHost(payload.hostId) } };
+    return { type: msg.type, reqId: String(msg.reqId || ""), payload: target };
+  }
+
+  if (msg.type === "tabs_mode") {
+    if (typeof payload.enabled !== "boolean") {
+      throw new Error("Некорректный режим вкладок.");
+    }
+    return { type: msg.type, reqId: String(msg.reqId || ""), payload: { enabled: payload.enabled } };
   }
 
   if (msg.type === "status_bar") {
@@ -239,11 +275,14 @@ function validateWebviewMessage(msg, taskTrackerUrl = "") {
 }
 
 const IMAGE_EXTENSIONS = { "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif" };
-async function savePastedImage(pultDir, payload) {
+async function savePastedImage(baseDir, payload) {
   const { mime, base64, name } = validateWebviewMessage({ type: "save_pasted_image", payload }).payload;
   const data = Buffer.from(base64, "base64");
   if (data.length > 15 * 1024 * 1024) throw new Error("Изображение больше 15 МБ.");
-  const dir = path.join(pultDir, ".local", "orch-gateway", "uploads");
+  const isDataDir = path.basename(String(baseDir || "")).toLowerCase() === "orch-gateway"
+    || fs.existsSync(path.join(baseDir, "orch-gateway.token"))
+    || fs.existsSync(path.join(baseDir, "state.db"));
+  const dir = isDataDir ? path.join(baseDir, "uploads") : path.join(baseDir, ".local", "orch-gateway", "uploads");
   await fs.promises.mkdir(dir, { recursive: true });
   const file = path.join(dir, `${Date.now()}-${crypto.randomBytes(8).toString("hex")}.${IMAGE_EXTENSIONS[mime]}`);
   await fs.promises.writeFile(file, data, { flag: "wx" });
@@ -268,6 +307,38 @@ function resolveSafeFilePath(rawPath, workspaceCwd) {
     throw new Error("Выход относительного пути за пределы рабочей папки запрещён.");
   }
   return resolved;
+}
+
+const NON_TEXT_FILE_EXTENSIONS = new Set([
+  ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".avif", ".tiff", ".tif",
+  ".pdf", ".mp4", ".webm", ".mov", ".mp3", ".wav", ".ogg",
+]);
+
+function isNonTextFilePath(filePath) {
+  return NON_TEXT_FILE_EXTENSIONS.has(path.extname(String(filePath || "")).toLowerCase());
+}
+
+async function openFileInEditor(vscodeApi, absPath, line) {
+  const uri = vscodeApi.Uri.file(absPath);
+  if (isNonTextFilePath(absPath)) {
+    await vscodeApi.commands.executeCommand("vscode.open", uri, { preview: false });
+    return;
+  }
+  try {
+    const doc = await vscodeApi.workspace.openTextDocument(uri);
+    const opts = { preview: false };
+    if (line) {
+      const pos = new vscodeApi.Position(Math.max(0, line - 1), 0);
+      opts.selection = new vscodeApi.Range(pos, pos);
+    }
+    await vscodeApi.window.showTextDocument(doc, opts);
+  } catch (err) {
+    if (!line && /binary|двоичн/i.test(String((err && err.message) || err))) {
+      await vscodeApi.commands.executeCommand("vscode.open", uri, { preview: false });
+      return;
+    }
+    throw err;
+  }
 }
 
 function buildWebviewHtml(templateHtml, uris, cspSource, nonce) {
@@ -316,14 +387,39 @@ function detectPultDir(extensionPath, configured) {
   return fs.existsSync(extensionPath) ? path.resolve(fs.realpathSync(extensionPath), "..") : parent;
 }
 
+function canonicalPath(directory) {
+  try { return fs.realpathSync(directory); }
+  catch { return path.resolve(directory); }
+}
+
+function pultIntegrationDir(dataDir, gatewayDir) {
+  if (dataDir) {
+    for (const directory of new Set([path.resolve(dataDir), canonicalPath(dataDir)])) {
+      const local = path.dirname(directory);
+      if (path.basename(directory) !== "orch-gateway" || path.basename(local) !== ".local") continue;
+      const root = path.dirname(local);
+      if (fs.existsSync(path.join(root, "pult_usage.py")) ||
+          fs.existsSync(path.join(local, "orchestra", "global-usage.json"))) return root;
+    }
+  }
+  if (gatewayDir) {
+    const sibling = path.resolve(canonicalPath(gatewayDir), "..", "pult");
+    if (fs.existsSync(path.join(sibling, "pult_usage.py"))) return sibling;
+  }
+  return "";
+}
+
 class GatewayClient {
   constructor(opts) {
     this.port = validatePort((opts && opts.port) || 47452);
     this.pultDir = (opts && opts.pultDir) || "";
-    this.tokenPath = (opts && opts.tokenPath) || path.join(this.pultDir, ".local", "orch-gateway", "orch-gateway.token");
+    const configuredDataDir = (opts && opts.dataDir) || process.env.ORCH_DATA_DIR || "";
+    this.dataDir = configuredDataDir || (this.pultDir ? path.join(this.pultDir, ".local", "orch-gateway") : "");
+    this.tokenPath = (opts && opts.tokenPath) || (this.dataDir ? path.join(this.dataDir, "orch-gateway.token") : path.join(this.pultDir, ".local", "orch-gateway", "orch-gateway.token"));
     this.pythonPath = (opts && opts.pythonPath) || "python";
     this.autoStart = Boolean(opts && opts.autoStart);
     this._spawnedPid = null;
+    this.lastHealth = null;
   }
 
   readToken() {
@@ -398,15 +494,56 @@ class GatewayClient {
     });
   }
 
-  async checkHealth() {
+  async checkHealthDetail() {
     const res = await this.request("GET", "/api/health", undefined, 1500);
+    this.lastHealth = res && typeof res === "object" ? res : null;
+    return this.lastHealth;
+  }
+
+  async checkHealth() {
+    const res = await this.checkHealthDetail();
     return Boolean(res && res.ok);
   }
 
-  async restart() {
+  checkGatewayCompatibility(health) {
+    if (!health || !health.ok) return { compatible: false, reason: "Шлюз не отвечает." };
+    const tokenPresent = Boolean(this.readToken());
+    if (!tokenPresent) {
+      return {
+        compatible: false,
+        reason: `Токен шлюза не найден в ${this.tokenPath}. Проверьте настройку pultOrch.dataDir или перезапустите шлюз.`,
+      };
+    }
+    if (health.data_dir && this.dataDir) {
+      const a = canonicalPath(health.data_dir);
+      const b = canonicalPath(this.dataDir);
+      if (path.relative(a, b) !== "") {
+        return {
+          compatible: false,
+          reason: `На порту ${this.port} работает шлюз с другим каталогом данных (${health.data_dir} вместо ${this.dataDir}).`,
+        };
+      }
+    }
+    if (health.design_mode === undefined && !health.capabilities) {
+      return {
+        compatible: false,
+        reason: `На порту ${this.port} отвечает старая версия шлюза без возможностей orchestra-chat (Design Mode / A–E).`,
+      };
+    }
+    return { compatible: true, reason: "" };
+  }
+
+  async restart({ force = false, confirmActive } = {}) {
     try {
-      const info = await this.request("GET", "/api/health", undefined, 1500);
+      const info = await this.checkHealthDetail();
       if (info && info.service === "orch-gateway" && Number.isInteger(info.pid) && info.pid > 0) {
+        const activeCount = Number(info.active_sessions) || 0;
+        if (!force && activeCount > 0 && typeof confirmActive === "function") {
+          const allowed = await confirmActive(activeCount, info);
+          if (!allowed) {
+            return false;
+          }
+        }
         if (process.platform === "win32") {
           spawnSync("taskkill", ["/F", "/T", "/PID", String(info.pid)], { stdio: "ignore", windowsHide: true });
         } else {
@@ -443,12 +580,23 @@ class GatewayClient {
     fs.mkdirSync(logDir, { recursive: true });
     const logPath = path.join(logDir, "vscode-spawn.log");
     const logFd = fs.openSync(logPath, "a");
+    const args = ["-X", "utf8", "-m", "gateway", "serve", "--port", String(this.port)];
+    const env = { ...process.env };
+    if (!env.ORCH_PULT_DIR) {
+      const integrationDir = pultIntegrationDir(this.dataDir, this.pultDir);
+      if (integrationDir) env.ORCH_PULT_DIR = integrationDir;
+    }
+    if (this.dataDir) {
+      args.push("--data-dir", this.dataDir);
+      env.ORCH_DATA_DIR = this.dataDir;
+    }
     try {
       const child = spawn(
         this.pythonPath,
-        ["-X", "utf8", "-m", "gateway", "serve", "--port", String(this.port)],
+        args,
         {
           cwd: this.pultDir,
+          env,
           detached: true,
           windowsHide: true,
           stdio: ["ignore", logFd, logFd],
@@ -589,9 +737,11 @@ function activate(context) {
   const makeClient = () => {
     const c = cfg();
     const pultDir = detectPultDir(context.extensionPath, c.get("pultDir"));
+    const dataDir = String(c.get("dataDir") || "").trim() || process.env.ORCH_DATA_DIR || "";
     return new GatewayClient({
       port: c.get("gatewayPort", 47452),
       pultDir,
+      dataDir,
       pythonPath: detectPythonExecutable(c.get("pythonPath")),
       autoStart: c.get("autoStartGateway", true),
     });
@@ -600,6 +750,13 @@ function activate(context) {
   let gateway = makeClient();
   const diffProvider = new DiffContentProvider();
   const activeWebviews = new Set();
+  const sessionTabs = new Set();
+  const sessionStatuses = new Map();
+  const globalStatusCursors = new Map();
+  let sidebarWebview;
+  let focusedTab;
+  let lastSessionTab;
+  let tabsMode = Boolean(context.workspaceState?.get("tabsMode", false));
   const notifiedRequests = new Set();
   const statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
   statusBar.command = "pultOrch.openTab";
@@ -611,6 +768,120 @@ function activate(context) {
     statusBar,
     vscode.workspace.registerTextDocumentContentProvider("pult-orch-diff", diffProvider)
   );
+
+  const hostKey = (hostId, sessionId) => `${hostId}:${sessionId}`;
+
+  function tabIconPath(tone) {
+    return {
+      light: vscode.Uri.file(path.join(context.extensionPath, "icons", `tab-${tone}-light.svg`)),
+      dark: vscode.Uri.file(path.join(context.extensionPath, "icons", `tab-${tone}-dark.svg`)),
+    };
+  }
+
+  function applyTabIcon(tab, explicitStatus = tab.target.status) {
+    const { hostId, sessionId, historyKey } = tab.target;
+    const cached = sessionId && sessionStatuses.get(hostKey(hostId, sessionId));
+    const current = !tab.sessionDeleted && (sessionId || historyKey)
+      ? cached?.status || explicitStatus || (historyKey ? "idle" : "stopped")
+      : "stopped";
+    const { tone } = chatStatus(current);
+    if (tab.iconTone === tone) return;
+    tab.panel.iconPath = tabIconPath(tone);
+    tab.iconTone = tone;
+  }
+
+  function syncTabIcons(hostId, sessionId) {
+    for (const tab of sessionTabs) {
+      if (tab.target.hostId === hostId && tab.target.sessionId &&
+          (!sessionId || tab.target.sessionId === sessionId)) applyTabIcon(tab);
+    }
+  }
+
+  function rememberSessionStatus(hostId, sessionId, status, eventId, epoch) {
+    if (!sessionId || typeof status !== "string" || !status) return;
+    const key = hostKey(hostId, sessionId);
+    const previous = sessionStatuses.get(key);
+    const sameEpoch = !epoch || !previous?.epoch || epoch === previous.epoch;
+    const lastEventId = sameEpoch ? previous?.eventId : undefined;
+    if (eventId !== undefined && lastEventId !== undefined && eventId < lastEventId) return;
+    sessionStatuses.set(key, { status, eventId: eventId ?? lastEventId, epoch: epoch || previous?.epoch });
+  }
+
+  function rememberSessionDetail(hostId, { session, pending_permissions: pending, epoch }) {
+    const status = pending?.length ? "awaiting_permission" : session.status;
+    rememberSessionStatus(hostId, session.id, status, session.last_event_id, epoch);
+    syncTabIcons(hostId, session.id);
+  }
+
+  function updateGlobalTabStatuses(hostId, event) {
+    const { type, payload: p, epoch, event_id: eventId } = event;
+    const cursor = globalStatusCursors.get(hostId);
+    const epochChanged = epoch && cursor?.epoch && epoch !== cursor.epoch;
+    const through = type === "snapshot" ? p.through_event_id ?? eventId : eventId;
+    if (cursor && !epochChanged && through <= cursor.through) return;
+    if (epochChanged && type !== "snapshot") return;
+    // A global permission notification has no session event ID. Compare against
+    // the latest session metadata seen on this host's global stream.
+    const sessionEventIds = (!epochChanged && cursor?.sessionEventIds) || new Map();
+    globalStatusCursors.set(hostId, { through, epoch: epoch || cursor?.epoch, sessionEventIds });
+
+    if (type === "snapshot") {
+      const pending = new Set((p.pending_permissions || []).map((req) => req.session_id));
+      for (const session of p.sessions) {
+        const status = pending.delete(session.id) ? "awaiting_permission" : session.status;
+        sessionEventIds.set(session.id, session.last_event_id);
+        rememberSessionStatus(hostId, session.id, status, session.last_event_id, epoch);
+      }
+      for (const id of pending) rememberSessionStatus(hostId, id, "awaiting_permission", sessionEventIds.get(id), epoch);
+      syncTabIcons(hostId);
+    } else if (type === "session_updated") {
+      const { id, status, last_event_id } = p.session;
+      sessionEventIds.set(id, last_event_id);
+      rememberSessionStatus(hostId, id, status, last_event_id, epoch);
+      syncTabIcons(hostId, id);
+    } else if (type === "permission_request") {
+      rememberSessionStatus(hostId, p.session_id, "awaiting_permission", sessionEventIds.get(p.session_id), epoch);
+      syncTabIcons(hostId, p.session_id);
+    } else if (type === "session_deleted") {
+      sessionEventIds.delete(p.session_id);
+      sessionStatuses.delete(hostKey(hostId, p.session_id));
+      for (const tab of sessionTabs) {
+        if (tab.target.hostId === hostId && tab.target.sessionId === p.session_id) {
+          tab.sessionDeleted = true;
+          applyTabIcon(tab);
+        }
+      }
+    }
+  }
+
+  function pushTabSelection() {
+    if (!sidebarWebview) return;
+    sidebarWebview.postMessage({
+      type: "host_push",
+      event: "tab_selected",
+      payload: focusedTab ? focusedTab.target : null,
+    });
+  }
+
+  async function restartGatewaySafely() {
+    gateway = makeClient();
+    let cancelled = false;
+    const ok = await gateway.restart({
+      confirmActive: async (activeCount) => {
+        const answer = await vscode.window.showWarningMessage(
+          `Сейчас в локальном шлюзе выполняется активных ходов: ${activeCount}. Перезапуск прервёт их.`,
+          { modal: true },
+          "Перезапустить и прервать"
+        );
+        if (answer !== "Перезапустить и прервать") {
+          cancelled = true;
+          return false;
+        }
+        return true;
+      },
+    });
+    return { ok, cancelled };
+  }
 
   function currentWorkspaceCwd() {
     const folders = vscode.workspace.workspaceFolders;
@@ -638,10 +909,10 @@ function activate(context) {
     );
   }
 
-  function bindWebview(webview, initialSessionId, isVisible, onVisibilityChange, reveal, initialHostId = "") {
+  function bindWebview(webview, view, isVisible, onVisibilityChange, reveal, tab, initialHostId = "") {
     const streams = new Map();
     const sessions = new Map();
-    let selectedHost = initialHostId;
+    let selectedHost = (tab && tab.target && tab.target.hostId) || initialHostId;
     activeWebviews.add(webview);
     const visibility = onVisibilityChange(() => {
       webview.postMessage({ type: "host_push", event: "visibility", payload: { visible: isVisible() } });
@@ -672,18 +943,23 @@ function activate(context) {
       const action = await vscode.window.showInformationMessage(
         `Оркестр: чат «${shortTitle}» ждёт разрешения`, "Открыть чат");
       if (action !== "Открыть чат") return;
+      if (tabsMode) {
+        openSessionTab(tabTarget({ sessionId, title: shortTitle, hostId }));
+        return;
+      }
       if (activeWebviews.has(webview) && selectedHost === hostId) {
         reveal();
         if (await webview.postMessage({ type: "host_push", event: "open_session", payload: { sessionId, hostId } })) return;
       }
-      openChatTab(sessionId, hostId);
+      openSessionTab(tabTarget({ sessionId, title: shortTitle, hostId }));
     }
 
     function relayGlobal(streamId, hostId) {
       let through = 0;
       return (event) => {
-        webview.postMessage({ type: "sse_event", streamId, event });
         const p = event.payload;
+        updateGlobalTabStatuses(hostId, event);
+        webview.postMessage({ type: "sse_event", streamId, event });
         if (hostId !== selectedHost) return;
         let pending = [];
         if (event.type === "snapshot") {
@@ -708,6 +984,26 @@ function activate(context) {
       };
     }
 
+    function relaySession(streamId, hostId, sessionId, afterId) {
+      let through = afterId;
+      return (event) => {
+        const { type, payload, epoch, event_id: eventId } = event;
+        if (type === "snapshot" && payload?.session?.id === sessionId) {
+          through = payload.stream_after_event_id ?? eventId;
+          rememberSessionDetail(hostId, { ...payload, epoch });
+        } else if (eventId === undefined || eventId > through) {
+          if (eventId !== undefined) through = eventId;
+          const status = type === "permission_request" ? "awaiting_permission"
+            : type === "session_status" || type === "status" ? payload?.status : undefined;
+          if (status) {
+            rememberSessionStatus(hostId, sessionId, status, eventId, epoch);
+            syncTabIcons(hostId, sessionId);
+          }
+        }
+        webview.postMessage({ type: "sse_event", streamId, event });
+      };
+    }
+
     const sub = webview.onDidReceiveMessage(async (rawMsg) => {
       let msg;
       try {
@@ -720,19 +1016,26 @@ function activate(context) {
       try {
         switch (msg.type) {
           case "save_pasted_image":
-            reply(msg.reqId, true, await savePastedImage(gateway.pultDir, msg.payload));
+            reply(msg.reqId, true, await savePastedImage(gateway.dataDir || gateway.pultDir, msg.payload));
             break;
-          case "get_config":
+          case "get_config": {
             await gateway.ensureRunning();
+            const compat = gateway.checkGatewayCompatibility(gateway.lastHealth);
             reply(msg.reqId, true, {
               gatewayUrl: `http://127.0.0.1:${gateway.port}`,
               workspaceCwd: currentWorkspaceCwd(),
               taskTrackerUrl: taskTrackerUrl(),
-              initialSessionId: initialSessionId || "",
-              initialHostId,
+              view,
+              tabsMode,
+              selectedTab: focusedTab?.target || null,
+              sessionTab: tab ? tab.target : null,
+              initialSessionId: (tab && tab.target && tab.target.sessionId) || "",
+              initialHostId: selectedHost,
               visible: isVisible(),
+              gatewayCompatibility: compat,
             });
             break;
+          }
 
           case "api_request": {
             if (msg.payload.path.endsWith("/api/quotas") && !isVisible()) {
@@ -743,6 +1046,11 @@ function activate(context) {
               await gateway.ensureRunning();
             }
             const data = await gateway.request(msg.payload.method, msg.payload.path, msg.payload.body);
+            const detailPath = msg.payload.method === "GET" && SESSION_DETAIL_PATH.exec(msg.payload.path);
+            if (detailPath && data?.session?.id === detailPath[2]) {
+              // An active turn may replay from before the status in this response, even from event 0.
+              rememberSessionDetail(detailPath[1] || "", data);
+            }
             reply(msg.reqId, true, data);
             break;
           }
@@ -760,7 +1068,7 @@ function activate(context) {
               sessionId,
               afterId,
               sessionId === "global" ? relayGlobal(msg.streamId, hostId)
-                : (event) => webview.postMessage({ type: "sse_event", streamId: msg.streamId, event }),
+                : relaySession(msg.streamId, hostId, sessionId, afterId),
               (status, detail) => webview.postMessage({ type: "sse_status", streamId: msg.streamId, status, detail }),
               { hostId, expectedEpoch }
             );
@@ -777,13 +1085,7 @@ function activate(context) {
 
           case "open_file": {
             const abs = resolveSafeFilePath(msg.payload.path, currentWorkspaceCwd());
-            const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(abs));
-            const opts = { preview: false };
-            if (msg.payload.line) {
-              const pos = new vscode.Position(Math.max(0, msg.payload.line - 1), 0);
-              opts.selection = new vscode.Range(pos, pos);
-            }
-            await vscode.window.showTextDocument(doc, opts);
+            await openFileInEditor(vscode, abs, msg.payload.line);
             reply(msg.reqId, true, { opened: abs });
             break;
           }
@@ -835,7 +1137,44 @@ function activate(context) {
           }
 
           case "open_in_tab":
-            openChatTab(msg.payload.sessionId, msg.payload.hostId);
+            openSessionTab(msg.payload);
+            reply(msg.reqId, true, { ok: true });
+            break;
+
+          case "tab_session":
+            if (tab) {
+              const prev = tab.target;
+              const { statusEventId, statusEpoch, ...target } = msg.payload;
+              if (prev.sessionId !== target.sessionId || prev.hostId !== target.hostId) tab.sessionDeleted = false;
+              tab.target = target;
+              selectedHost = msg.payload.hostId;
+              if (target.sessionId && !tab.sessionDeleted && target.status) {
+                const cached = sessionStatuses.get(hostKey(target.hostId, target.sessionId));
+                if (!statusEpoch || !cached?.epoch || cached.epoch === statusEpoch) {
+                  rememberSessionStatus(target.hostId, target.sessionId, target.status, statusEventId, statusEpoch);
+                }
+                syncTabIcons(target.hostId, target.sessionId);
+              } else {
+                applyTabIcon(tab);
+              }
+              if (msg.payload.title) {
+                tab.panel.title = msg.payload.title;
+              }
+              if (focusedTab === tab && (prev.sessionId !== msg.payload.sessionId || prev.historyKey !== msg.payload.historyKey ||
+                  prev.hostId !== msg.payload.hostId)) {
+                pushTabSelection();
+              }
+            }
+            break;
+
+          case "tabs_mode":
+            if (tab) break;
+            await context.workspaceState?.update("tabsMode", msg.payload.enabled);
+            tabsMode = msg.payload.enabled;
+            for (const wv of activeWebviews) {
+              wv.postMessage({ type: "host_push", event: "tabs_mode", payload: { enabled: tabsMode } });
+            }
+            if (tabsMode && view === "board") await vscode.commands.executeCommand("pultOrch.chatView.focus");
             reply(msg.reqId, true, { ok: true });
             break;
 
@@ -847,14 +1186,18 @@ function activate(context) {
             reply(msg.reqId, true, await vscode.env.openExternal(vscode.Uri.parse(msg.payload.url)));
             break;
 
-          case "restart_gateway":
-            gateway = makeClient();
-            await gateway.restart();
-            reply(msg.reqId, true, { ok: true });
+          case "restart_gateway": {
+            const res = await restartGatewaySafely();
+            if (res.cancelled) {
+              reply(msg.reqId, false, { cancelled: true }, "Перезапуск шлюза отменён: выполняются активные ходы.", 409);
+            } else {
+              reply(msg.reqId, true, { ok: res.ok });
+            }
             break;
+          }
 
           case "status_bar":
-            statusBar.text = `$(comment-discussion) ${msg.payload.text || "Оркестр"}`;
+            if (!tab) statusBar.text = `$(comment-discussion) ${msg.payload.text || "Оркестр"}`;
             break;
 
           default:
@@ -871,33 +1214,99 @@ function activate(context) {
     };
   }
 
-  function openChatTab(initialSessionId, initialHostId = "") {
+  function tabOptions() {
+    return {
+      enableScripts: true,
+      retainContextWhenHidden: true,
+      localResourceRoots: [vscode.Uri.file(path.join(context.extensionPath, "ui"))],
+    };
+  }
+
+  function openBoard(initialHostId = "") {
     const panel = vscode.window.createWebviewPanel(
-      "pultOrch.chatTab",
-      "Оркестр Чат",
-      vscode.ViewColumn.Beside,
-      {
-        enableScripts: true,
-        retainContextWhenHidden: true,
-        localResourceRoots: [vscode.Uri.file(path.join(context.extensionPath, "ui"))],
-      }
+      "pultOrch.chatTab", "Оркестр Чат", vscode.ViewColumn.Beside, tabOptions()
     );
+    const disposeBinding = bindWebview(panel.webview, "board",
+      () => panel.visible, (listener) => panel.onDidChangeViewState(listener), () => panel.reveal(), undefined, initialHostId);
     panel.webview.html = renderHtmlForWebview(panel.webview);
-    const disposeBinding = bindWebview(panel.webview, initialSessionId || "",
-      () => panel.visible, (listener) => panel.onDidChangeViewState(listener), () => panel.reveal(), initialHostId);
     panel.onDidDispose(disposeBinding);
+  }
+
+  function findSessionTab(target) {
+    const tabs = [...sessionTabs];
+    const hostMatch = (t) => (t.target.hostId || "") === (target.hostId || "");
+    if (target.sessionId) {
+      const exact = tabs.find((t) => hostMatch(t) && t.target.sessionId === target.sessionId);
+      if (exact) return exact;
+    }
+    if (target.historyKey) {
+      return tabs.find((t) => hostMatch(t) && t.target.historyKey === target.historyKey &&
+        (!target.sessionId || !t.target.sessionId));
+    }
+    if (!target.sessionId && !target.hasDraft) {
+      return tabs.find((t) => hostMatch(t) && !t.target.sessionId && !t.target.historyKey && !t.target.hasDraft);
+    }
+  }
+
+  function bindSessionTab(panel, target) {
+    const tab = { panel, target };
+    sessionTabs.add(tab);
+    applyTabIcon(tab);
+    panel.webview.options = tabOptions();
+    const disposeBinding = bindWebview(panel.webview, "session",
+      () => panel.visible, (listener) => panel.onDidChangeViewState(listener), () => panel.reveal(), tab, target.hostId || "");
+    function updateSelection() {
+      if (panel.active) focusedTab = lastSessionTab = tab;
+      else if (focusedTab === tab) focusedTab = undefined;
+      else return;
+      pushTabSelection();
+    }
+    const selection = panel.onDidChangeViewState(updateSelection);
+    panel.onDidDispose(() => {
+      disposeBinding();
+      selection.dispose();
+      sessionTabs.delete(tab);
+      if (lastSessionTab === tab) lastSessionTab = undefined;
+      if (focusedTab === tab) {
+        focusedTab = undefined;
+        pushTabSelection();
+      }
+    });
+    updateSelection();
+    panel.webview.html = renderHtmlForWebview(panel.webview);
+  }
+
+  function openSessionTab(target) {
+    const existing = findSessionTab(target);
+    if (existing) {
+      if (target.sessionId && !existing.target.sessionId) {
+        existing.target = target;
+        existing.panel.webview.postMessage({
+          type: "host_push", event: "open_session", payload: { sessionId: target.sessionId,
+            historyKey: target.historyKey, hostId: target.hostId || "" }
+        });
+      }
+      applyTabIcon(existing, target.status || existing.target.status);
+      if (target.status) existing.target.status = target.status;
+      existing.panel.reveal();
+      return;
+    }
+    const title = target.title || (target.sessionId || target.historyKey ? "Оркестр Чат" : "Новый чат");
+    const panel = vscode.window.createWebviewPanel(SESSION_TAB_TYPE, title, vscode.ViewColumn.Active, tabOptions());
+    bindSessionTab(panel, target);
   }
 
   const sidebarProvider = {
     resolveWebviewView(webviewView) {
-      webviewView.webview.options = {
-        enableScripts: true,
-        localResourceRoots: [vscode.Uri.file(path.join(context.extensionPath, "ui"))],
-      };
-      webviewView.webview.html = renderHtmlForWebview(webviewView.webview);
-      const disposeBinding = bindWebview(webviewView.webview, "",
+      sidebarWebview = webviewView.webview;
+      webviewView.webview.options = tabOptions();
+      const disposeBinding = bindWebview(webviewView.webview, "sidebar",
         () => webviewView.visible, (listener) => webviewView.onDidChangeVisibility(listener), () => webviewView.show(false));
-      webviewView.onDidDispose(disposeBinding);
+      webviewView.webview.html = renderHtmlForWebview(webviewView.webview);
+      webviewView.onDidDispose(() => {
+        disposeBinding();
+        if (sidebarWebview === webviewView.webview) sidebarWebview = undefined;
+      });
     },
   };
 
@@ -919,7 +1328,18 @@ function activate(context) {
       end_line: sel ? sel.end.line + 1 : 1,
       selection: selectionOnly ? editor.document.getText(sel) : undefined,
     };
+    if (tabsMode || focusedTab) {
+      if (lastSessionTab) {
+        lastSessionTab.panel.reveal();
+        lastSessionTab.panel.webview.postMessage({ type: "host_push", event: "attach_item", payload });
+      } else {
+        vscode.window.showInformationMessage("Откройте вкладку чата Оркестра для вложения.");
+      }
+      return;
+    }
+    const tabWebviews = new Set([...sessionTabs].map((tab) => tab.panel.webview));
     for (const wv of activeWebviews) {
+      if (tabWebviews.has(wv)) continue;
       wv.postMessage({ type: "host_push", event: "attach_item", payload });
     }
   }
@@ -928,12 +1348,25 @@ function activate(context) {
     vscode.window.registerWebviewViewProvider("pultOrch.chatView", sidebarProvider, {
       webviewOptions: { retainContextWhenHidden: true },
     }),
-    vscode.commands.registerCommand("pultOrch.openTab", () => openChatTab("")),
+    vscode.window.registerWebviewPanelSerializer ? vscode.window.registerWebviewPanelSerializer(SESSION_TAB_TYPE, {
+      async deserializeWebviewPanel(panel, state) {
+        const target = tabTarget(state?.sessionTab);
+        if (findSessionTab(target)) panel.dispose();
+        else bindSessionTab(panel, target);
+      },
+    }) : { dispose() {} },
+    vscode.commands.registerCommand("pultOrch.openTab", () => {
+      if (!tabsMode) return openBoard();
+      openSessionTab(tabTarget());
+    }),
     vscode.commands.registerCommand("pultOrch.attachActiveFile", () => pushActiveEditor(false)),
     vscode.commands.registerCommand("pultOrch.attachSelection", () => pushActiveEditor(true)),
     vscode.commands.registerCommand("pultOrch.restartGateway", async () => {
-      gateway = makeClient();
-      const ok = await gateway.restart();
+      const { ok, cancelled } = await restartGatewaySafely();
+      if (cancelled) {
+        vscode.window.showInformationMessage("Перезапуск локального шлюза отменён.");
+        return;
+      }
       if (ok) {
         for (const wv of activeWebviews) {
           wv.postMessage({ type: "host_push", event: "gateway_restarted", payload: {} });
@@ -958,6 +1391,8 @@ module.exports = {
   validateWebviewMessage,
   savePastedImage,
   resolveSafeFilePath,
+  isNonTextFilePath,
+  openFileInEditor,
   buildWebviewHtml,
   GatewayClient,
   DiffContentProvider,

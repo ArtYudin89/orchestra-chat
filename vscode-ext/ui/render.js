@@ -75,6 +75,7 @@
     return split > 0 ? nativeKey(key.slice(0, split), key.slice(split + 1)) : "";
   }
 
+  const activeOrder = new Map([["awaiting_permission", 0], ["working", 1], ["starting", 1]]);
   const attentionOrder = new Map([["awaiting_permission", 0], ["error", 2]]);
   const severity = new Map([["awaiting_permission", 3], ["error", 2], ["working", 1], ["starting", 1]]);
   const isActive = (status) => status === "working" || status === "starting" || status === "awaiting_permission";
@@ -84,17 +85,26 @@
       (Number(session.last_event_id) || 0) <= (Number(session.attention_dismissed_event_id) || 0);
   }
 
-  function buildSessionTree({ sessions = [], historyItems = [], activePeerRuns = [], filters = {} }) {
+  function buildSessionTree({ sessions = [], historyItems = [], activePeerRuns = [], filters = {}, chatLayout = {} }) {
     const nodes = new Map();
     const aliases = new Map();
     const recordedRuns = new Set();
     const archive = filters.listMode === "archive";
     const deleted = filters.listMode === "deleted";
+    const organize = !archive && !deleted;
+    const groups = new Map(Object.entries(chatLayout.groups || {}).sort((a, b) => a[1].localeCompare(b[1]))
+      .map(([id, title]) => [id, { id, title, rows: [] }]));
     const q = (filters.q || "").trim().toLowerCase();
     const suppressedPeerErrors = new Set();
     function add(key, source, item) {
       const status = item.status || item.live_status || (source === "peer_run" ? "working" : "idle");
-      const node = { key, source, item, status, children: [], duplicates: [],
+      const layoutKey = item.gateway_session_id ? "gw:" + item.gateway_session_id : key;
+      const placement = organize && (chatLayout.placements?.[layoutKey] || chatLayout.placements?.[key]);
+      const group = groups.get(placement?.group_id);
+      const node = { key, source, item, status, groupId: group?.id, groupTitle: group?.title,
+        peerErrorsDismissedAt: placement?.peer_errors_dismissed_at || "",
+        pinnedAt: placement?.pinned_at || "", children: [], duplicates: [],
+        handoffHistory: [], handoffExpanded: false, isHandoffAncestor: false, supersededBy: null,
         subtreeUpdatedAt: item.updated_at || item.started_at || "", descendantCount: 0,
         aggregateStatus: "idle", hasActiveChild: false, hasMatchedChild: false };
       nodes.set(key, node);
@@ -131,6 +141,29 @@
 
     const parents = new Map();
     const lookup = (key) => nodes.get(key) || aliases.get(key);
+    // The audience follows the recorded call stack even if its rows are hidden or detached.
+    const peerNodes = new Set();
+    const continuations = new Map();
+    for (const node of nodes.values()) {
+      const { item } = node;
+      if (item.link_kind === "peer" || item.is_peer === true) {
+        peerNodes.add(node);
+      } else if (item.link_kind === "handoff" || item.link_kind === "transfer") {
+        const parent = lookup("gw:" + (item.parent_gateway_id || item.parent_session_id || ""))
+          || lookup(parentKey(item.parent_native_key));
+        if (!parent) continue;
+        if (!continuations.has(parent)) continuations.set(parent, []);
+        continuations.get(parent).push(node);
+      }
+    }
+    const pending = [...peerNodes];
+    while (pending.length) {
+      for (const node of continuations.get(pending.pop()) || []) {
+        if (peerNodes.has(node)) continue;
+        peerNodes.add(node);
+        pending.push(node);
+      }
+    }
     for (const [key, node] of nodes) {
       const { item } = node;
       if (!deleted && (Boolean(item.archived) !== archive || (archive && node.source !== "gateway")
@@ -145,10 +178,31 @@
       const parent = lookup("gw:" + gatewayId) || lookup(native);
       const label = item.parent_title || parent?.item.title || PROVIDER_LABELS[item.peer_caller] || item.peer_caller || "";
       if (item.link_kind === "peer") {
-        if (parent && parent !== node) parents.set(node, parent);
+        if (parent && parent !== node && !node.pinnedAt && (!node.groupId || node.groupId === parent.groupId)) parents.set(node, parent);
         node.orphanParentLabel = label;
       } else if (["handoff", "transfer"].includes(item.link_kind)) {
-        node.handoffFrom = { gatewayId, nativeKey: native, label: label || gatewayId || item.parent_native_key };
+        const parentProvider = parent?.item.profile || parent?.item.provider
+          || (native ? native.split(":")[0] : "");
+        node.handoffFrom = { gatewayId, nativeKey: native, label: label || gatewayId || item.parent_native_key,
+          ...(parentProvider ? { provider: parentProvider } : {}) };
+      }
+    }
+    // Attach handoff/transfer continuations of a subsession (e.g. refusal fallback of a peer)
+    // as children of that subsession so the full call stack stays visible in the tree.
+    if (!deleted) {
+      let linked = true;
+      while (linked) {
+        linked = false;
+        for (const node of nodes.values()) {
+          if (parents.has(node) || !node.handoffFrom || node.pinnedAt) continue;
+          const parent = lookup("gw:" + node.handoffFrom.gatewayId) || lookup(node.handoffFrom.nativeKey);
+          if (!parent || parent === node || !nodes.has(parent.key)) continue;
+          if (node.groupId && node.groupId !== parent.groupId) continue;
+          if (parents.has(parent)) {
+            parents.set(node, parent);
+            linked = true;
+          }
+        }
       }
     }
     // Break one edge in each cycle before visiting descendants.
@@ -169,7 +223,7 @@
       child.orphanParentLabel = "";
     }
     const activeId = filters.activeSessionId;
-    const childPriority = (node) => attentionOrder.get(node.status) ?? (isActive(node.status) ? 1 : 3);
+    const childPriority = (node) => activeOrder.get(node.status) ?? (node.status === "error" ? 2 : 3);
     const latest = (a, b) => {
       const left = Date.parse(a), right = Date.parse(b);
       if (!Number.isFinite(left) || !Number.isFinite(right)) return (b || "").localeCompare(a || "");
@@ -189,17 +243,29 @@
       const matches = matchesProvider && (!q || matchesQuery);
       const activeFilter = filters.listMode === "active";
       node.matched = Boolean(matchesQuery || item.matched_via_child);
-      node.containsSelection = Boolean(activeId && (item.id === activeId || item.gateway_session_id === activeId));
+      node.containsSelection = Boolean(activeId && (item.id === activeId || item.gateway_session_id === activeId)
+        || filters.activeNativeKey && filters.activeNativeKey === nativeKey(item.provider, item.native_id || item.native_session_id));
       const updated = item.updated_at || item.started_at || "";
-      const olderPeer = dismissedThrough && (!updated || latest(dismissedThrough, updated) <= 0);
-      if (olderPeer && status === "error" && node.source === "gateway") suppressedPeerErrors.add(item.id);
-      const suppressed = archive || deleted || attentionDismissed(item) || olderPeer ||
+      const peerCutoff = latest(dismissedThrough, node.peerErrorsDismissedAt) > 0
+        ? node.peerErrorsDismissedAt : dismissedThrough;
+      const olderPeer = status === "error" && peerCutoff && (!updated || latest(peerCutoff, updated) <= 0);
+      if (olderPeer && node.source === "gateway") suppressedPeerErrors.add(item.id);
+      const dismissed = attentionDismissed(item);
+      const suppressed = archive || deleted || dismissed || olderPeer ||
         (node.source === "native" && !(depth && status === "error"));
-      const unread = (Number(item.last_reply_event_id) || 0) > (Number(item.read_reply_event_id) || 0);
-      const rank = attentionOrder.get(status) ?? (unread ? 1 : 3);
-      node.attentionRank = suppressed ? 3 : rank;
-      const cutoff = latest(dismissedThrough, item.attention_dismissed_at) > 0
-        ? item.attention_dismissed_at : dismissedThrough;
+      const unread = item.reply_for_user === true || (Number(item.last_reply_event_id) || 0) > (Number(item.read_reply_event_id) || 0)
+        || Boolean(item.unread_reply_event_id);
+      node.unreadReply = !archive && !deleted && unread;
+      node.hasAlert = !suppressed && attentionOrder.has(status);
+      node.hasErrorAlert = node.hasAlert && status === "error";
+      const replyPending = node.unreadReply && !dismissed;
+      const personalByDefault = !peerNodes.has(node);
+      const personalAlert = node.hasAlert && (status !== "error" || (item.error_for_user === true || personalByDefault));
+      const personalReply = replyPending && (item.reply_for_user === true || personalByDefault);
+      node.attentionRank = personalAlert ? attentionOrder.get(status) : (personalReply ? 1 : 3);
+      node.hasPendingEvent = node.hasAlert || replyPending;
+      const cutoff = latest(peerCutoff, item.attention_dismissed_at) > 0
+        ? item.attention_dismissed_at : peerCutoff;
       node.children = node.children.filter((child) => visit(child, depth + 1, parentMatched || matches, cutoff));
       node.children.sort((a, b) => childPriority(a) - childPriority(b) || latest(a.item.updated_at, b.item.updated_at));
       for (const child of node.children) {
@@ -210,46 +276,107 @@
         }
         node.hasMatchedChild ||= child.matched || child.hasMatchedChild;
         node.containsSelection ||= child.containsSelection;
+        node.hasAlert ||= child.hasAlert;
+        node.hasErrorAlert ||= child.hasErrorAlert;
+        node.hasPendingEvent ||= child.hasPendingEvent;
         node.attentionRank = Math.min(node.attentionRank, child.attentionRank);
       }
       node.hasActiveChild = severity.has(node.aggregateStatus);
       node.expanded = filters.treeExpandedOverrides?.get(node.key)
-        ?? (node.hasActiveChild || node.hasMatchedChild || Boolean(q && item.matched_via_child));
-      return node.children.length || ((!activeFilter || childPriority(node) <= 1)
+        ?? (node.hasActiveChild || node.children.some((child) => child.hasPendingEvent || child.handoffFrom)
+          || node.hasMatchedChild || Boolean(q && item.matched_via_child));
+      return node.children.length || ((!activeFilter || activeOrder.has(status))
         && (matches || parentMatched || (q && item.matched_via_child)));
     }
-    const roots = [...nodes.values()].filter((node) => !parents.has(node) && visit(node, 0, false))
+    const visitedRoots = [...nodes.values()].filter((node) => !parents.has(node) && visit(node, 0, false))
       .sort((a, b) => deleted ? latest(a.item.deleted_at, b.item.deleted_at) || b.item.id.localeCompare(a.item.id)
         : latest(a.subtreeUpdatedAt, b.subtreeUpdatedAt));
-    const attention = [], recent = [], history = [];
-    const groups = new Map();
+    // Collapse superseded handoff/transfer ancestors under their newest continuation.
+    const rootSet = new Set(visitedRoots);
+    const handoffNext = new Map();
+    const handoffPrev = new Map();
+    if (!archive && !deleted) {
+      for (const node of visitedRoots) {
+        if (node.source !== "gateway" || !node.handoffFrom) continue;
+        const src = lookup("gw:" + node.handoffFrom.gatewayId) || lookup(node.handoffFrom.nativeKey);
+        if (!src || src === node || !rootSet.has(src)) continue;
+        if (!src.supersededBy) src.supersededBy = node;
+        if (src.pinnedAt || (src.groupId && src.groupId !== node.groupId)) continue;
+        if (activeOrder.has(src.status) || src.hasActiveChild) continue;
+        if (handoffNext.has(src) || handoffPrev.has(node)) continue;
+        // Avoid cycles: walk forward from node to make sure we do not reach src.
+        let cursor = node;
+        let cycle = false;
+        while (cursor) {
+          if (cursor === src) { cycle = true; break; }
+          cursor = handoffNext.get(cursor);
+        }
+        if (cycle) continue;
+        handoffNext.set(src, node);
+        handoffPrev.set(node, src);
+      }
+      for (const head of visitedRoots) {
+        if (handoffNext.has(head)) continue;
+        let prev = handoffPrev.get(head);
+        while (prev) {
+          prev.isHandoffAncestor = true;
+          prev.supersededBy = head;
+          head.handoffHistory.push(prev);
+          prev = handoffPrev.get(prev);
+        }
+        if (head.handoffHistory.length) {
+          head.handoffExpanded = filters.handoffExpandedOverrides?.get(head.key)
+            ?? head.handoffHistory.some((h) => h.containsSelection || (q && !head.matched && h.matched));
+        }
+      }
+    }
+    const roots = visitedRoots.filter((node) => !node.isHandoffAncestor);
+    const pinned = [], attention = [], recent = [], history = [];
+    const duplicates = new Map();
     for (const node of roots) {
+      if (node.pinnedAt) { pinned.push(node); continue; }
       if (node.attentionRank < 3) { attention.push(node); continue; }
-      if (node.source === "gateway" && filters.groupDuplicates !== false && !archive && !deleted
+      if (node.groupId) { groups.get(node.groupId).rows.push(node); continue; }
+      if (node.source === "gateway" && filters.groupDuplicates !== false && !archive && !deleted && !node.hasPendingEvent
           && !isActive(node.status) && !(node.hasActiveChild && node.expanded)) {
         const title = (node.item.title || "").trim().toLowerCase().replace(/\s+/g, " ");
         const key = node.item.task_key ? "task:" + node.item.task_key : title.length >= 6 ? "title:" + title : "";
         if (key) {
           node.groupKey = key;
-          const main = groups.get(key);
+          const main = duplicates.get(key);
           if (main) { main.duplicates.push(node); continue; }
-          groups.set(key, node);
+          duplicates.set(key, node);
         }
       }
       recent.push(node);
     }
-    for (const node of groups.values()) {
+    for (const node of duplicates.values()) {
       const selected = node.containsSelection || node.duplicates.some((other) => other.containsSelection);
       const override = filters.groupExpanded?.get(node.groupKey);
       node.groupExpanded = override && (!selected || override.selection === activeId) ? override.open : selected;
     }
     attention.sort((a, b) => a.attentionRank - b.attentionRank || latest(a.subtreeUpdatedAt, b.subtreeUpdatedAt));
-    return { attention, recent, history, suppressedPeerErrors };
+    pinned.sort((a, b) => latest(a.pinnedAt, b.pinnedAt));
+    const namedGroups = organize ? [...groups.values()].filter((g) => g.rows.length ||
+      (filters.listMode !== "active" && !q && !filters.provider)) : [];
+    return { pinned, attention, namedGroups, recent, history, suppressedPeerErrors };
   }
 
   // Matches absolute Windows paths (C:/foo/bar.py:12), POSIX paths (/foo/bar.js:5),
-  // or relative workspace file paths (gateway/server.py:42) with known source extensions.
-  const FILE_REF_RE = /(?<![A-Za-z0-9_/@.-])((?:[A-Za-z]:[\\/][^\s"'`<>()[\]{}:]+|(?:[A-Za-z0-9_.-]+[\\/])+[A-Za-z0-9_.-]+\.(?:py|js|cjs|mjs|ts|tsx|jsx|json|md|html|css|toml|yaml|yml|sh|ps1|sql|bsl|xbsl|txt|c|cpp|h|hpp|go|rs))(?::(\d{1,6}))?)(?![A-Za-z0-9_])/g;
+  // or relative workspace file paths (gateway/server.py:42, pics/shot.png) with known extensions.
+  const FILE_REF_RE = /(?<![A-Za-z0-9_/@.-])((?:[A-Za-z]:[\\/][^\s"'`<>()[\]{}:]+|(?:[A-Za-z0-9_.-]+[\\/])+[A-Za-z0-9_.-]+\.(?:py|js|cjs|mjs|ts|tsx|jsx|json|md|html|css|toml|yaml|yml|sh|ps1|sql|bsl|xbsl|txt|c|cpp|h|hpp|go|rs|png|jpg|jpeg|gif|webp|bmp|ico|avif|svg|pdf))(?::(\d{1,6}))?)(?![A-Za-z0-9_])/gi;
+
+  function decodeFileTarget(rawTarget, isFileUri) {
+    let target = rawTarget;
+    if (isFileUri || /%[0-9A-Fa-f]{2}/.test(target)) {
+      try {
+        target = decodeURIComponent(target);
+      } catch (_err) {
+        // Leave malformed percent-encoding unchanged.
+      }
+    }
+    return target;
+  }
 
   function linkifyFiles(escapedText) {
     return escapedText.replace(FILE_REF_RE, (full, _matched, lineStr) => {
@@ -287,13 +414,20 @@
         linkSpans.push(`<a class="ext-link" href="${escapeAttr(href)}" target="_blank" rel="noopener noreferrer">${label}</a>`);
         return `\u0000LINK${idx}\u0000`;
       }
-      const fileMatch = href.match(/^(?:file:\/\/\/?)?(.+?)(?:#L(\d+)|:(\d+))?$/);
-      if (fileMatch && !/^[a-z][a-z0-9+.-]*:/i.test(href.replace(/^file:\/\/\/?/i, "").replace(/^[A-Za-z]:[\\/]/, ""))) {
-        const target = fileMatch[1];
-        const line = fileMatch[2] || fileMatch[3] || "";
-        const lineAttr = line ? ` data-file-line="${escapeAttr(line)}"` : "";
-        linkSpans.push(`<button type="button" class="file-link" data-file-path="${escapeAttr(target)}"${lineAttr}>${label}</button>`);
-        return `\u0000LINK${idx}\u0000`;
+      const isFileUri = /^file:\/\/\/?/i.test(href);
+      let stripped = href;
+      if (isFileUri) {
+        stripped = href.replace(/^file:\/\/\/(?=[A-Za-z](?::|%3A)[\\/])/i, "").replace(/^file:\/\//i, "");
+      }
+      const fileMatch = stripped.match(/^(.+?)(?:#L(\d+)(?:-L?\d+)?|:(\d+))?$/);
+      if (fileMatch) {
+        const target = decodeFileTarget(fileMatch[1], isFileUri);
+        if (!/^[a-z][a-z0-9+.-]*:/i.test(target.replace(/^[A-Za-z]:[\\/]/, ""))) {
+          const line = fileMatch[2] || fileMatch[3] || "";
+          const lineAttr = line ? ` data-file-line="${escapeAttr(line)}"` : "";
+          linkSpans.push(`<button type="button" class="file-link" data-file-path="${escapeAttr(target)}"${lineAttr}>${label}</button>`);
+          return `\u0000LINK${idx}\u0000`;
+        }
       }
       return label;
     });
@@ -542,10 +676,40 @@
       hint, recommendedProvider };
   }
 
+  const DRAFT_UUID_WRAP_RE = /(?:\(\s*)?(?:(?:id|ид)\s+сесси[ия]\s+|сесси[яи]\s+)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:\s*\))?/gi;
+  const DRAFT_TASK_KEY_RE = /\b[A-Z]{2,10}-[0-9]{1,6}\b/;
+  const DRAFT_PATH_RE = /(?:[A-Za-z]:[\\/]|[A-Za-z0-9_.-]+[\\/])(?:[A-Za-z0-9_.\\/-]+[\\/])?([A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,8})\b/g;
+
+  function draftTitle(text, maxLen = 64) {
+    const raw = String(text || "").replace(/\s+/g, " ").trim();
+    if (!raw) return "Новая сессия";
+    const taskMatch = raw.match(DRAFT_TASK_KEY_RE);
+    const taskKey = taskMatch ? taskMatch[0] : "";
+    let cleaned = raw
+      .replace(DRAFT_UUID_WRAP_RE, " ")
+      .replace(DRAFT_PATH_RE, "$1")
+      .replace(/^[#>*\-\s]+/, "")
+      .replace(/\(\s*\)/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!cleaned) {
+      const uuidMatch = raw.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
+      cleaned = uuidMatch ? `Сессия ${uuidMatch[0].slice(0, 8)}` : raw;
+    }
+    if (taskKey && !cleaned.includes(taskKey)) cleaned = `${taskKey}: ${cleaned}`;
+    if (cleaned.length <= maxLen) return cleaned;
+    const budget = Math.max(12, maxLen - 1);
+    const slice = cleaned.slice(0, budget);
+    const space = slice.lastIndexOf(" ");
+    const cut = (space >= Math.floor(budget * 0.55) ? slice.slice(0, space) : slice).replace(/[,:;.\-–—(\s]+$/, "");
+    return (cut || slice.trim()) + "…";
+  }
+
   return {
     PROVIDER_LABELS,
     STATUS_LABELS,
     chatStatus,
+    draftTitle,
     escapeHtml,
     escapeAttr,
     linkifyFiles,

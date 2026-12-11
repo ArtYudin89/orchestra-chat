@@ -1023,6 +1023,8 @@ test("VS Code host switch routes RPC and SSE, hides Design Mode and uses the new
   assert.match(select.children[1].textContent, /В сети.*Требуют внимания: 3/);
   assert.match(select.children[2].textContent, /Нет связи/);
   assert.equal(select.value, "desktop");
+  assert.equal(select.title, select.children[0].textContent);
+  assert.equal(get("web-host-controls").hidden, false);
   assert.equal(get("btn-design").hidden, false);
   assert.ok(rows().includes(local.id));
 
@@ -1165,12 +1167,19 @@ function deferred() {
 }
 
 function chatFixture({ sessions = [], items = [], models = [], quotas = [], workspaceCwd = "", taskTrackerUrl = "",
-  request, runtime, saved = {}, config = {}, kind } = {}) {
+  request, runtime, saved = {}, config = {}, kind, hosts } = {}) {
   const stored = new Map(sessions.map((s) => [s.id, { provider: "codex", status: "idle", mode: "default", ...s }]));
-  const fixture = { calls: [], streams: [], notices: [], statuses: [], externals: [], saved, stored };
+  const fixture = { calls: [], streams: [], tabs: [], notices: [], statuses: [], externals: [], saved, stored };
   const fakeBridge = {
     kind,
     async getConfig() { return { workspaceCwd, taskTrackerUrl, ...config }; },
+    ...(hosts ? { async listHosts() { return hosts; }, setHost(host) { fixture.host = host; } } : {}),
+    async openInNewTab(sessionId, historyKey, title, status) { fixture.tabs.push({ sessionId, historyKey, title, status }); },
+    async setTabsMode(enabled) { fixture.push("tabs_mode", { enabled }); },
+    reportTabSession({ status, ...target }) {
+      fixture.reportedTab = { ...target, status };
+      fixture.saved.sessionTab = target;
+    },
     async showDiff(before, after, title) { fixture.diff = [before, after, title]; },
     async openExternal(url) { fixture.externals.push(url); },
     async savePastedImage(payload) {
@@ -1188,7 +1197,7 @@ function chatFixture({ sessions = [], items = [], models = [], quotas = [], work
       return () => {};
     },
     subscribeStream(id, after, emit, status) {
-      const sub = { id, emit, status, closed: false };
+      const sub = { id, after, emit, status, closed: false };
       fixture.streams.push(sub);
       return () => { sub.closed = true; };
     },
@@ -1233,6 +1242,7 @@ function chatFixture({ sessions = [], items = [], models = [], quotas = [], work
         const s = stored.get(id);
         if (method === "PATCH") {
           Object.assign(s, body);
+          if (body.read_reply_event_id && body.read_reply_event_id === s.unread_reply_event_id) s.unread_reply_event_id = 0;
           if (body.attention_dismissed) Object.assign(s, { attention_dismissed_at: new Date().toISOString(),
             attention_dismissed_event_id: s.last_event_id || 0 });
         }
@@ -1272,10 +1282,11 @@ test("Design Mode overlay ignores synthetic clicks and never captures form contr
   const handlers = new Map();
   const bindingCalls = [];
   const box = { x: 0, y: 0, left: 0, top: 0, right: 40, bottom: 20, width: 40, height: 20 };
-  const publicText = { data: "Visible", parentElement: null };
+  const publicText = { nodeType: 3, data: "Visible", parentElement: null, getRootNode: () => document };
   let protectedNodes = [];
   class Element {
     constructor(tag, isPrivate = false) {
+      this.nodeType = 1;
       this.localName = tag;
       this.classList = [];
       this.isPrivate = isPrivate;
@@ -1283,6 +1294,9 @@ test("Design Mode overlay ignores synthetic clicks and never captures form contr
     }
     get value() { throw new Error("The overlay read form data"); }
     getRootNode() { return document; }
+    matches(selector) {
+      return Boolean(this.closest(selector));
+    }
     closest(selector) {
       return selector.includes("input") && (this.isPrivate || ["input", "textarea", "select"].includes(this.localName))
         ? this : null;
@@ -1298,15 +1312,16 @@ test("Design Mode overlay ignores synthetic clicks and never captures form contr
     querySelectorAll: (selector) => selector.includes("input") ? protectedNodes : [],
     createRange: () => ({ selectNodeContents() {}, getClientRects: () => [box] }),
     createTreeWalker: () => {
-      const nodes = [publicText, ...protectedNodes.map((parentElement) => ({
-        parentElement, get data() { throw new Error("The overlay read protected text"); },
+      const nodes = [publicText, ...protectedNodes, ...protectedNodes.map((parentElement) => ({
+        nodeType: 3, parentElement, getRootNode: () => document,
+        get data() { throw new Error("The overlay read protected text"); },
       }))];
       return { nextNode: () => nodes.shift() };
     },
     documentElement: { clientWidth: 700, clientHeight: 480 },
   };
   const window = { addEventListener: (name, handler) => handlers.set(name, handler) };
-  const context = vm.createContext({ window, top: window, document, Element, NodeFilter: { SHOW_TEXT: 4 },
+  const context = vm.createContext({ window, top: window, document, Element, NodeFilter: { SHOW_ELEMENT: 1, SHOW_TEXT: 4 },
     CSS: { escape: (value) => value }, innerWidth: 700, innerHeight: 480, scrollX: 0, scrollY: 0, devicePixelRatio: 1,
     location: { origin: "http://localhost", protocol: "http:", hostname: "localhost", href: "http://localhost/" },
     getComputedStyle: () => ({ getPropertyValue: () => "" }), orchDesignClick: (id) => bindingCalls.push(id),
@@ -1638,7 +1653,9 @@ test("Removing a dirty copy displays blockers before a separate force confirmati
     if (!route.endsWith("/worktree/remove")) return undefined;
     if (!body.force) throw Object.assign(new Error("Blocked"), { status: 409, data: {
       blockers: { active: false, dirty_files: ["fix.txt"], untracked_files: ["new.txt"], unmerged_commits: ["abc"] },
+      confirm_token: "tok_dirty_1234",
     } });
+    assert.equal(body.confirm_token, "tok_dirty_1234");
     const updated = { ...f.stored.get(session.id), worktree_path: "" };
     f.stored.set(session.id, updated);
     return { session: updated };
@@ -2180,7 +2197,7 @@ test("Dismiss attention from menu, banner and section, and renew it on a later e
   await bulk.handlers.get("click")(clickEvent());
   assert.ok(f.calls.some((c) => c.method === "POST" && c.route.endsWith("/dismiss-errors") && c.body.cwd === a.cwd));
   assert.equal(f.get("session-list").querySelector(".section-action-btn"), null);
-  const child = { id: "s_child", status: "error", link_kind: "peer", parent_session_id: a.id,
+  const child = { id: "s_child", status: "error", error_for_user: true, link_kind: "peer", parent_session_id: a.id,
     updated_at: "2020-01-01T00:00:00Z" };
   const tree = (parent) => render.buildSessionTree({ sessions: [parent, child] });
   assert.equal(tree(dismissed).attention.length, 0);
@@ -2231,6 +2248,62 @@ test("A metadata reply only displays the title returned by the gateway redactor"
   assert.doesNotMatch(f.row("s_one").children[0].innerHTML, /test-private-value/);
 });
 
+test("Internal peer activity stays in the tree without moving the lead chat into attention", () => {
+  const head = { id: "head", status: "working" };
+  const peer = { id: "peer", link_kind: "peer", parent_session_id: head.id, unread_reply_event_id: 11 };
+  const failed = { id: "failed", link_kind: "peer", parent_gateway_id: head.id, status: "error" };
+  const continuation = { id: "follow-up", link_kind: "handoff", parent_session_id: peer.id,
+    provider: "codex", native_session_id: "follow-up", unread_reply_event_id: 12 };
+  const nested = { id: "nested", link_kind: "transfer", parent_native_key: "codex:follow-up", unread_reply_event_id: 13 };
+  const children = [peer, failed, continuation, nested];
+  const tree = (session, descendants = children) => render.buildSessionTree({ sessions: [session, ...descendants] });
+
+  const busy = tree(head);
+  assert.deepEqual(busy.attention, []);
+  const root = busy.recent[0];
+  assert.equal(root.item.id, head.id);
+  assert.equal(root.expanded, true);
+  assert.equal(root.aggregateStatus, "error");
+  assert.equal(root.children.find((node) => node.item.id === failed.id).status, "error");
+
+  const answered = tree({ ...head, status: "idle" }, [peer, continuation, nested]).recent[0];
+  assert.equal(answered.expanded, true);
+  const [branch] = answered.children;
+  assert.equal(branch.unreadReply, true);
+  assert.equal(branch.expanded, true);
+  assert.equal(branch.children[0].children[0].unreadReply, true);
+
+  const directReply = { ...head, last_reply_event_id: 14, read_reply_event_id: 10 };
+  assert.equal(tree(directReply).attention[0].item.id, head.id);
+  assert.equal(tree({ ...head, status: "error" }).attention[0].item.id, head.id);
+  const pending = tree(head, [...children.slice(0, -1), { ...nested, status: "awaiting_permission" }]);
+  assert.equal(pending.attention[0].item.id, head.id);
+  assert.equal(pending.attention[0].aggregateStatus, "awaiting_permission");
+});
+
+test("Peer reply audience follows stored links even when the parent row is hidden", () => {
+  const peer = { id: "peer", link_kind: "peer", parent_session_id: "missing", archived: true };
+  const continuation = { id: "follow-up", link_kind: "handoff", parent_session_id: peer.id, unread_reply_event_id: 21 };
+  const legacyPeer = { id: "legacy-peer", unread_reply_event_id: 22 };
+  const history = { provider: "codex", native_id: "legacy-journal", gateway_session_id: legacyPeer.id, is_peer: true };
+  const userChat = { id: "user-chat", link_kind: "transfer", parent_session_id: "some-user-chat",
+    unread_reply_event_id: 23, reply_for_user: false };
+  const pending = { id: "pending", link_kind: "peer", parent_session_id: "missing", status: "awaiting_permission" };
+  const directReply = { id: "direct-reply", link_kind: "peer", parent_session_id: "missing",
+    status: "error", reply_for_user: true, error_for_user: false };
+  const directError = { id: "direct-error", link_kind: "peer", parent_session_id: "missing",
+    status: "error", error_for_user: true };
+  const unmarkedPeer = { id: "unmarked-peer", link_kind: "peer", unread_reply_event_id: 25, status: "error",
+    reply_for_user: false, error_for_user: false };
+
+  const sessions = [peer, continuation, legacyPeer, userChat, pending, directReply, directError, unmarkedPeer];
+  const rows = render.buildSessionTree({ sessions, historyItems: [history] });
+  assert.deepEqual(rows.attention.map((node) => node.item.id).sort(), ["direct-error", "direct-reply", "pending", "user-chat"]);
+  assert.deepEqual(rows.recent.map((node) => node.item.id).sort(), ["follow-up", "legacy-peer", "unmarked-peer"]);
+  assert.ok(rows.recent.every((node) => node.unreadReply));
+  assert.equal(rows.attention.find((node) => node.item.id === directReply.id).unreadReply, true);
+});
+
 test("Peer tree unifies gateway aliases, aggregates descendants and limits visual depth", () => {
   const sessions = [
     { id: "later", provider: "codex", updated_at: "2026-12-01T10:00:00Z" },
@@ -2248,10 +2321,10 @@ test("Peer tree unifies gateway aliases, aggregates descendants and limits visua
   ];
   const args = { sessions, historyItems };
   const { attention, recent, history } = render.buildSessionTree(args);
-  assert.deepEqual(attention.map((n) => n.key), ["gw:root"]);
-  assert.deepEqual(recent.map((n) => n.key), ["gw:later", "native:kimi:n"]);
+  assert.deepEqual(attention, []);
+  assert.deepEqual(recent.map((n) => n.key), ["gw:root", "gw:later", "native:kimi:n"]);
   assert.deepEqual(history, []);
-  const root = attention[0], middle = root.children[0].children[0], deep = middle.children[0];
+  const root = recent[0], middle = root.children[0].children[0], deep = middle.children[0];
   assert.equal(root.subtreeUpdatedAt, historyItems[2].updated_at);
   assert.deepEqual([root.descendantCount, root.aggregateStatus, root.hasActiveChild, root.expanded], [3, "awaiting_permission", true, true]);
   assert.deepEqual([middle.depth, deep.depth, deep.depthBadge, deep.item.link_confidence], [2, 2, "ур. 3", "inferred"]);
@@ -2265,14 +2338,14 @@ test("Peer tree unifies gateway aliases, aggregates descendants and limits visua
   assert.deepEqual(newerCli.recent.map((n) => n.key), ["native:antigravity:fresh_cli", "gw:old_gw"]);
   assert.deepEqual(newerCli.history, []);
   const found = render.buildSessionTree({ ...args, filters: { q: "needle" } });
-  assert.deepEqual(found.attention.map((n) => n.key), ["gw:root"]);
-  assert.equal(found.attention[0].hasMatchedChild, true);
+  assert.deepEqual(found.recent.map((n) => n.key), ["gw:root"]);
+  assert.equal(found.recent[0].hasMatchedChild, true);
   assert.equal(found.history.length, 0);
   const children = ["error", "working", "awaiting_permission", "starting"].map((live_status, i) => ({
     provider: "kimi", native_id: "sort" + i, updated_at: "2026-12-0" + (i + 1), link_kind: "peer",
     parent_gateway_id: "root", live_status,
   }));
-  const sorted = render.buildSessionTree({ sessions, historyItems: children }).attention.find((n) => n.key === "gw:root");
+  const sorted = render.buildSessionTree({ sessions, historyItems: children }).recent.find((n) => n.key === "gw:root");
   assert.deepEqual(sorted.children.map((n) => n.status), ["awaiting_permission", "starting", "working", "error"]);
 });
 
@@ -2294,11 +2367,13 @@ test("Peer tree breaks cycles, keeps orphan and handoff roots and groups only in
   assert.equal(recent.find((n) => n.key === "gw:busy").status, "working");
   const main = recent.find((n) => n.key === "gw:a");
   assert.deepEqual(main.handoffFrom, { gatewayId: "src", nativeKey: "", label: "Источник" });
+  assert.deepEqual(main.handoffHistory.map((n) => n.key), ["gw:src"]);
+  assert.equal(recent.find((n) => n.key === "gw:src"), undefined);
   assert.deepEqual(main.duplicates.map((n) => n.key), ["gw:b"]);
   assert.equal(main.groupExpanded, true);
   assert.equal(recent.find((n) => n.key === "gw:d").duplicates.length, 1);
   assert.equal(recent.find((n) => n.key === "gw:orphan").orphanParentLabel, "Claude");
-  const all = recent.flatMap((n) => [n, ...n.children, ...n.duplicates]);
+  const all = recent.flatMap((n) => [n, ...n.children, ...n.duplicates, ...n.handoffHistory]);
   assert.deepEqual(all.map((n) => n.item.id).sort(), sessions.map((s) => s.id).sort());
   assert.ok(recent.find((n) => n.key === "gw:self"));
   assert.equal(render.buildSessionTree({ sessions, filters: { groupDuplicates: false } }).recent.length, recent.length + 2);
@@ -2365,6 +2440,54 @@ test("Sidebar opens and remembers branches, merges live calls from both lists an
   assert.equal(handoff.textContent, "⇄ из Родитель");
   await hit(handoff);
   assert.equal(f.streams.at(-1).id, parent.id);
+});
+
+test("Copy acknowledgements expire and preserve a replacement banner", async () => {
+  for (const sidebar of [false, true]) {
+    const timers = new Map();
+    const nativeId = "copy-fixture";
+    const f = chatFixture({
+      config: sidebar ? { view: "sidebar", tabsMode: true } : {},
+      models: [{ provider: "codex", supported: true, available: true, models: [{ id: "fixture-model" }] }],
+      items: [{ source: "native", provider: "codex", native_id: nativeId, title: "Fixture chat", resumable: true }],
+      runtime: {
+        navigator: { clipboard: { writeText: async (text) => assert.equal(text, nativeId) } },
+        setTimeout(callback, delay) {
+          const id = Symbol();
+          if (delay === 2000) timers.set(id, callback);
+          return id;
+        },
+        clearTimeout(id) { timers.delete(id); },
+      },
+      request(method, route) {
+        if (method === "POST" && route.endsWith("/open")) throw new Error("Fixture error");
+      },
+    });
+    await tick();
+    const row = f.get("session-list").children.find((entry) => entry.dataset.nodeKey === "native:codex:" + nativeId);
+    const banner = f.get(sidebar ? "navigator-notice" : "banner");
+    await f.action(row, "Скопировать ID сессии", true);
+    assert.match(banner.textContent, /ID сессии скопирован/);
+    assert.equal(banner.hidden, false);
+    assert.equal(timers.size, 1);
+    const [first] = timers.keys();
+
+    await f.action(row, "Скопировать ID сессии", true);
+    assert.equal(timers.has(first), false);
+    assert.equal(timers.size, 1);
+    const [[id, expire]] = timers;
+    timers.delete(id);
+    expire();
+    assert.equal(banner.hidden, true);
+    assert.equal(banner.textContent, "");
+
+    await f.action(row, "Скопировать ID сессии", true);
+    assert.equal(timers.size, 1);
+    await f.action(row, "Продолжить (Codex)", true);
+    assert.equal(timers.size, 0);
+    assert.equal(banner.hidden, false);
+    assert.match(banner.textContent, /Fixture error/);
+  }
 });
 
 test("External CLI and live peer_run chats have full context menus on narrow and wide panels", async () => {
@@ -2496,6 +2619,591 @@ test("Completed replies copy original Markdown, collapse long bodies and retry t
   assert.deepEqual(posts.map((p) => [p.body.text, p.body.attachments[0].path]), [["Ещё раз", attachments[0].path], ["Ещё раз", attachments[0].path]]);
   assert.notEqual(posts[0].body.idempotency_key, posts[1].body.idempotency_key);
   assert.equal(editor.value, "Мой черновик");
+});
+
+test("VS Code sidebar routes chat selection to editor tabs and can switch back", async () => {
+  const item = { provider: "codex", native_id: "outside-root", title: "External" };
+  const f = chatFixture({ sessions: [{ id: "s_main", title: "Main", status: "working" }], items: [item],
+    config: { view: "sidebar", tabsMode: true } });
+  await tick();
+  assert.ok(f.get("shell").classList.contains("tab-navigator"));
+  assert.equal(f.get("btn-tabs-mode").attrs["aria-pressed"], "true");
+  assert.equal(f.streams.length, 0);
+  await f.row("s_main").handlers.get("click")();
+  await f.get("session-list").children.find((row) => row.dataset.historyId).handlers.get("click")();
+  await f.click("btn-new-chat");
+  assert.deepEqual(f.tabs, [
+    { sessionId: "s_main", historyKey: "", title: "Main", status: "working" },
+    { sessionId: "", historyKey: "native:codex:outside-root", title: "External", status: "idle" },
+    { sessionId: "", historyKey: "", title: "", status: "" },
+  ]);
+  f.push("tab_selected", { sessionId: "s_main" });
+  assert.ok(f.row("s_main").classList.contains("active"));
+  assert.equal(f.streams.length, 0);
+  await f.click("btn-tabs-mode");
+  assert.ok(!f.get("shell").classList.contains("tab-navigator"));
+  await f.row("s_main").handlers.get("click")();
+  assert.equal(f.streams.at(-1).id, "s_main");
+});
+
+test("An inactive editor tab acknowledges only the reply it shows when revealed", async () => {
+  const f = chatFixture({ sessions: [{ id: "s_main", title: "Main", last_event_id: 17, unread_reply_event_id: 17 }],
+    config: { view: "session", tabsMode: true, initialSessionId: "s_main", visible: false } });
+  await tick();
+  assert.equal(f.reportedTab.sessionId, "s_main");
+  assert.equal(f.saved.sessionTab.title, "Main");
+  assert.equal(f.stored.get("s_main").unread_reply_event_id, 17);
+  f.global({ type: "snapshot", payload: { sessions: [{ ...f.stored.get("s_main"), last_event_id: 25, unread_reply_event_id: 25 }] } });
+  assert.ok(!f.calls.some((c) => c.body.read_reply_event_id));
+  f.push("visibility", { visible: true });
+  await tick();
+  assert.equal(f.stored.get("s_main").unread_reply_event_id, 0);
+  assert.ok(f.calls.some((c) => c.body.read_reply_event_id === 17));
+  assert.ok(!f.calls.some((c) => c.body.read_reply_event_id === 25));
+  assert.equal(f.streams[0].closed, true);
+  assert.deepEqual(f.streams.map((s) => [s.id, s.after]), [["s_main", 17], ["s_main", 17]]);
+});
+
+test("A new editor stays a draft through a populated snapshot and restart, and reports drafts with text or attachments", async () => {
+  const first = { id: "s_first", unread_reply_event_id: 11 };
+  const f = chatFixture({ kind: "vscode", config: { view: "session", tabsMode: true }, sessions: [first] });
+  await tick();
+  f.global({ type: "snapshot", payload: { sessions: [first] } });
+  f.push("gateway_restarted");
+  await tick();
+  assert.equal(f.saved.sessionTab.sessionId, "");
+  assert.equal(f.streams.length, 0);
+  assert.ok(!f.calls.some((c) => /^\/api\/(sessions|history)(\?|\/)|^\/api\/chat-layout$/.test(c.route)));
+  assert.ok(f.calls.some((c) => c.route === "/api/projects"));
+  assert.ok(f.calls.some((c) => c.route.startsWith("/api/projects/git?")));
+  assert.equal(f.get("btn-tabs-mode").hidden, true);
+  await f.click("btn-new-chat");
+  const input = f.get("input-text");
+  input.value = "Unsent draft";
+  input.handlers.get("input")();
+  await f.click("btn-new-chat");
+  assert.equal(f.saved.sessionTab.hasDraft, true);
+  assert.equal(input.value, "Unsent draft");
+  input.value = "";
+  input.handlers.get("input")();
+  assert.ok(!f.saved.sessionTab.hasDraft);
+  f.push("attach_item", { type: "file", path: "example.txt" });
+  assert.equal(f.saved.sessionTab.hasDraft, true);
+  assert.deepEqual(f.tabs, Array(2).fill({ sessionId: "", historyKey: "", title: "", status: "" }));
+});
+
+test("New chat, opening another session and a delayed handoff leave the source editor and its stream intact", async () => {
+  let finish;
+  const response = new Promise((resolve) => { finish = resolve; });
+  const models = ["codex", "claude"].map((provider) => ({ provider, available: true, supported: true, models: [] }));
+  const f = chatFixture({ kind: "vscode", sessions: [{ id: "s_source" }, { id: "s_target" }], models,
+    config: { view: "session", tabsMode: false, sessionTab: { sessionId: "s_source" } },
+    request(method, route) { if (method === "POST" && route.endsWith("/handoff")) return response; } });
+  await tick();
+  await f.click("btn-new-chat");
+  f.push("open_session", { sessionId: "s_target" });
+  f.get("sel-handoff-provider").value = "claude";
+  const pending = f.click("btn-handoff-go");
+  assert.equal(f.streams[0].closed, false);
+  assert.equal(f.tabs.length, 2);
+  finish({ session: { id: "s_handoff", title: "Continuation" } });
+  await pending;
+  assert.deepEqual(f.tabs.map((t) => t.sessionId), ["", "s_target", "s_handoff"]);
+  assert.equal(f.streams[0].closed, false);
+  assert.equal(f.saved.sessionTab.sessionId, "s_source");
+});
+
+test("The tab navigator preserves unread replies and selected rows, and updates header and extra filters", async () => {
+  const session = { id: "s_main", title: "Waiting", unread_reply_event_id: 17 };
+  const host = { host_id: "desktop", local: true, online: true, label: "Локальный", attention_count: 1 };
+  const f = chatFixture({ kind: "vscode", sessions: [session], hosts: [host],
+    config: { view: "sidebar", tabsMode: true, selectedTab: { sessionId: session.id }, initialSessionId: session.id },
+    request(_method, route) {
+      if (route === "/api/health") return { design_mode: true };
+      if (route === "/api/projects") return { projects: [{ cwd: "C:/work", name: "Project" }] };
+    } });
+  await tick();
+  f.global({ type: "snapshot", payload: { sessions: [session] } });
+  f.push("visibility", { visible: true });
+  assert.equal(f.streams.length, 0);
+  assert.ok(!f.calls.some((c) => c.body.read_reply_event_id));
+  assert.ok(f.row(session.id).classList.contains("active"));
+  assert.equal(f.get("draft-worktree").hidden, true);
+  assert.equal(f.get("btn-design").hidden, true);
+  assert.equal(f.get("design-panel").hidden, true);
+  assert.equal(f.get("web-host-controls").hidden, true);
+  assert.equal(f.get("web-host").title, "Локальный · В сети · Требуют внимания: 1");
+  const filters = f.get("btn-sidebar-filters"), extra = f.get("sidebar-extra-filters");
+  assert.equal(extra.hidden, true);
+  await f.click("btn-sidebar-filters");
+  assert.equal(extra.hidden, false);
+  assert.equal(filters.attrs["aria-expanded"], "true");
+  assert.equal(filters.textContent, "Фильтры");
+  const provider = f.get("history-provider"), project = f.get("project-filter"), sleeping = f.get("hide-sleeping");
+  provider.value = "codex"; provider.handlers.get("change")();
+  project.value = "C:/work"; project.handlers.get("change")();
+  sleeping.checked = true; sleeping.handlers.get("change")();
+  assert.equal(filters.textContent, "Фильтры (3)");
+  assert.equal(filters.dataset.active, "true");
+  provider.value = ""; provider.handlers.get("change")();
+  await f.click("filter-cwd");
+  sleeping.checked = false; sleeping.handlers.get("change")();
+  assert.equal(filters.dataset.active, "false");
+  await f.click("btn-sidebar-filters");
+  assert.equal(filters.attrs["aria-expanded"], "false");
+  await f.click("btn-tabs-mode");
+  assert.equal(f.get("draft-worktree").hidden, false);
+  assert.equal(f.get("btn-design").hidden, false);
+  await f.click("btn-design");
+  await f.click("btn-tabs-mode");
+  assert.equal(f.get("design-panel").hidden, true);
+});
+
+test("Navigator connection errors use the visible notice and clear on reconnection", async () => {
+  let fail = true;
+  const f = chatFixture({ config: { view: "sidebar", tabsMode: true },
+    request(_method, route) { if (fail && route === "/api/health") throw Error("disconnected"); } });
+  await tick();
+  assert.equal(f.get("navigator-notice").hidden, false);
+  assert.match(f.get("navigator-notice").textContent, /disconnected/);
+  assert.ok(f.get("navigator-notice").classList.contains("error"));
+  fail = false;
+  f.push("gateway_restarted");
+  await tick();
+  assert.equal(f.get("navigator-notice").hidden, true);
+  assert.equal(f.get("navigator-notice").textContent, "");
+});
+
+test("A native history tab persists the remote host and uses the fresh history item through a restore", async () => {
+  const target = { sessionId: "", historyKey: "native:codex:outside-chat", hostId: "build" };
+  const item = { provider: "codex", native_id: "outside-chat", cwd: "D:/fresh", title: "Fresh journal", live_status: "waiting" };
+  const hosts = [{ host_id: "desktop", local: true, online: true }, { host_id: "build", local: false, online: true }];
+  let saved = { sidebarFilters: { hideSleeping: true } };
+  for (const config of [{ sessionTab: { ...target, status: "error" } }, null]) {
+    let receive;
+    const mod = { exports: {} };
+    vm.runInNewContext(fs.readFileSync(path.join(__dirname, "../vscode-ext/ui/bridge.js"), "utf8"), {
+      module: mod, window: { addEventListener(_name, fn) { receive = fn; } }, setTimeout() {}, clearTimeout() {},
+    });
+    const sent = [];
+    const api = {
+      getState: () => saved,
+      setState(value) {
+        assert.equal(Object.hasOwn(value.sessionTab || {}, "status"), false);
+        saved = value;
+      },
+      postMessage(raw) {
+        const msg = ext.validateWebviewMessage(raw);
+        sent.push(msg);
+        if (!msg.reqId) return;
+        let result = {};
+        if (msg.type === "get_config") result = { view: "session", tabsMode: true, ...(config || { sessionTab: saved.sessionTab }) };
+        if (msg.payload.path === "/api/hosts") result = { hosts };
+        if (msg.payload.path?.startsWith("/api/hosts/build/api/history/codex/outside-chat?")) result = { item, messages: [] };
+        queueMicrotask(() => receive({ data: { type: "rpc_response", reqId: msg.reqId, ok: true, result } }));
+      },
+    };
+    const elements = mountChat(mod.exports.createVsCodeBridge(api), { acquireVsCodeApi: () => api });
+    await tick();
+    assert.equal(elements.get("meta-cwd").textContent, item.cwd);
+    assert.deepEqual({ ...saved.sessionTab }, { ...target, title: item.title });
+    assert.equal(saved.sidebarFilters.hideSleeping, true);
+    assert.ok(sent.some((msg) => msg.type === "tab_session" && msg.payload.hostId === "build" &&
+      msg.payload.title === item.title && msg.payload.status === "waiting"));
+    assert.ok(!sent.some((msg) => /\/api\/(history\?|sessions(?:\?|\/)|projects|chat-layout)/.test(msg.payload?.path || "")));
+  }
+});
+
+test("A history menu continuation opens a separate tab only after the gateway responds", async () => {
+  let finish;
+  const pending = new Promise((resolve) => { finish = resolve; });
+  const item = { provider: "codex", native_id: "outside-chat", title: "Outside", can_resume: true };
+  const models = [{ provider: "codex", supported: true, available: true, models: [] }];
+  const f = chatFixture({ items: [item], models, sessions: [{ id: "s_source" }], config: { view: "board" },
+    request(method, route) { if (method === "POST" && route.endsWith("/open")) return pending; } });
+  await tick();
+  f.push("tabs_mode", { enabled: true });
+  const row = f.get("session-list").children.find((r) => r.dataset.historyId);
+  const button = f.menu(row).children.find((b) => b.textContent?.startsWith("Продолжить"));
+  assert.ok(button);
+  const action = button.handlers.get("click")(clickEvent());
+  assert.equal(f.streams[0].closed, false);
+  assert.deepEqual(f.tabs, []);
+  finish({ session: { id: "s_continued", title: "Continued" } });
+  await action;
+  await tick();
+  assert.equal(f.streams[0].closed, false);
+  assert.deepEqual(f.tabs.map((t) => t.sessionId), ["s_continued"]);
+});
+
+test("A single offline VS Code host and a single online web host both expose the host controls", async () => {
+  const host = { host_id: "desktop", label: "Desktop", local: true, online: false };
+  const offline = chatFixture({ kind: "vscode", hosts: [host] });
+  const online = chatFixture({ kind: "web", config: { basePath: "/chat", hosts: [{ ...host, online: true }], hostId: host.host_id } });
+  await tick();
+  assert.equal(offline.get("web-host-controls").hidden, false);
+  assert.match(offline.get("web-host").title, /Нет связи/);
+  assert.equal(online.get("web-host-controls").hidden, false);
+  assert.match(online.get("web-host").title, /В сети/);
+});
+
+test("External session updates synchronize the open model, effort and permission selectors without writing them back", async () => {
+  const session = { id: "s_one", provider: "codex", model: "m1", effort: "low", mode: "default" };
+  const models = [{ provider: "codex", available: true, supported: true, default_model: "m1",
+    models: ["m1", "m2"].map((id) => ({ id, efforts: ["low", "high"] })) }];
+  const f = chatFixture({ sessions: [session], models });
+  await tick();
+  assert.equal(f.get("btn-tabs-mode").hidden, false);
+  f.global({ type: "snapshot", payload: { sessions: [session] } });
+  f.global({ type: "session_updated", event_id: 10, payload: { session: {
+    ...session, model: "m2", effort: "high", mode: "plan", last_event_id: 9 } } });
+  assert.deepEqual(["sel-model", "sel-effort", "sel-mode"].map((id) => f.get(id).value), ["m2", "high", "plan"]);
+  assert.ok(!f.calls.some((c) => c.method === "PATCH"));
+});
+
+test("A completed Codex turn offers a manual Gemini review and opens the linked chat once", async () => {
+  const proof = 3;
+  let resolveReview;
+  const pending = new Promise((resolve) => { resolveReview = resolve; });
+  const models = ["codex", "antigravity"].map((provider) => ({ provider, available: true, supported: true, models: [] }));
+  const f = chatFixture({ sessions: [{ id: "source", status: "working" }], models, request(method, route) {
+    if (method === "POST" && route === "/api/sessions/source/review") return pending;
+  } });
+  await tick();
+  const banner = f.get("banner");
+  const action = () => banner.querySelector(".review-codex");
+  assert.equal(action(), null);
+  const stream = f.streams[0];
+  stream.emit({ type: "text_delta", payload: { delta: "Готовое решение" } });
+  stream.emit({ type: "turn_done", payload: { stop_reason: "end_turn", message_id: proof, review_message_id: proof } });
+  assert.equal(banner.hidden, false);
+  assert.equal(action().textContent, "Проверить решение в Antigravity Gemini");
+  assert.equal(f.calls.filter((c) => c.route.endsWith("/review")).length, 0);
+  const launch = action().handlers.get("click")(clickEvent());
+  assert.equal(action().disabled, true);
+  await action().handlers.get("click")(clickEvent());
+  assert.deepEqual(f.calls.filter((c) => c.route.endsWith("/review")), [
+    { method: "POST", route: "/api/sessions/source/review", body: { message_id: proof } },
+  ]);
+  const session = { id: "review", status: "working", provider: "antigravity", mode: "plan" };
+  f.stored.set(session.id, session);
+  resolveReview({ session });
+  await launch;
+  assert.equal(f.streams.at(-1).id, session.id);
+  assert.equal(f.get("sel-provider").value, "antigravity");
+  assert.equal(banner.hidden, true);
+});
+
+test("Folder filter keeps subdirectory peer sessions and live CLI peer_runs attached to a parent in the folder", async () => {
+  const parent = { id: "s_parent", provider: "antigravity", cwd: "C:\\repo", title: "Сравнение скилов", status: "working",
+    updated_at: "2026-12-10T08:20:00Z" };
+  const subPeer = { id: "s_sub", provider: "codex", cwd: "C:\\repo\\orchestra-chat", title: "Этап B", status: "idle",
+    link_kind: "peer", parent_session_id: parent.id, updated_at: "2026-12-10T08:16:00Z" };
+  const liveRun = { source: "peer_run", run_id: "pr_stage_c", provider: "codex", cwd: "C:\\repo\\pult",
+    title: "Этап C", live_status: "working", link_kind: "peer", parent_gateway_id: parent.id, pid: 26900 };
+  const unrelated = { id: "s_other", provider: "codex", cwd: "C:\\other", title: "Чужой чат", status: "idle",
+    updated_at: "2026-12-10T08:15:00Z" };
+
+  const f = chatFixture({
+    workspaceCwd: "C:\\repo",
+    sessions: [parent, subPeer],
+    request(_method, route) {
+      if (route.startsWith("/api/sessions?")) return { sessions: [parent, subPeer], active_peer_runs: [liveRun] };
+      if (route.startsWith("/api/history?")) return { items: [], active_peer_runs: [liveRun] };
+    },
+  });
+  await tick();
+  f.global({ type: "snapshot", payload: { sessions: [parent, subPeer, unrelated] } });
+  await tick();
+  assert.ok(f.row(parent.id), "Parent in workspace must be visible");
+  assert.ok(f.row(subPeer.id), "Peer child in subdirectory must survive syncGlobalList folder filter");
+  assert.equal(f.row(subPeer.id).dataset.depth, "1");
+  const liveRow = f.get("session-list").children.find((r) => r.dataset.nodeKey === "run:pr_stage_c");
+  assert.ok(liveRow, "Live CLI peer_run in subdirectory must be visible under parent");
+  assert.equal(liveRow.dataset.depth, "1");
+  assert.equal(f.row(unrelated.id), undefined, "Unrelated chat from another folder must stay hidden");
+});
+
+function vscodeTabsFixture({ request } = {}) {
+  const panels = [];
+  const prefs = new Map();
+  const streams = new Map();
+  let sidebar, serializer;
+  const disposable = () => ({ dispose() {} });
+  const makeWebview = () => ({
+    asWebviewUri: (url) => url,
+    cspSource: "vscode-resource:",
+    messages: [],
+    async postMessage(message) { this.messages.push(message); return true; },
+    onDidReceiveMessage(fn) { this.receive = fn; return disposable(); },
+  });
+  function makePanel(type, title) {
+    const listeners = [];
+    const panel = {
+      type, title, active: true, visible: true, reveals: 0, webview: makeWebview(),
+      reveal() { this.reveals++; },
+      onDidChangeViewState: disposable,
+      onDidDispose(fn) { listeners.push(fn); },
+      dispose() { this.disposed = true; for (const fn of listeners) fn(); },
+    };
+    panels.push(panel);
+    return panel;
+  }
+  const mock = {
+    Uri: { file: (file) => file },
+    ViewColumn: { Active: -1 },
+    StatusBarAlignment: { Right: 1 },
+    workspace: { getConfiguration: () => ({ get: (_key, fallback) => fallback }), registerTextDocumentContentProvider: disposable },
+    commands: { registerCommand: disposable },
+    window: {
+      createStatusBarItem: () => ({ show() {} }),
+      createWebviewPanel: makePanel,
+      registerWebviewViewProvider(id, provider) { sidebar = provider; },
+      registerWebviewPanelSerializer(id, value) {
+        assert.equal(id, "pultOrch.sessionTab");
+        serializer = value;
+      },
+    },
+  };
+  const mod = { exports: {} };
+  const file = path.join(__dirname, "../vscode-ext/extension.js");
+  const extensionRequire = require("node:module").createRequire(file);
+  vm.runInNewContext(fs.readFileSync(file, "utf8"), { module: mod, process, Buffer, URL, URLSearchParams,
+    require: (name) => name === "vscode" ? mock : extensionRequire(name) });
+  mod.exports.GatewayClient.prototype.ensureRunning = async () => true;
+  mod.exports.GatewayClient.prototype.openSseStream = (id, _after, emit, _status, { hostId }) => {
+    const key = `${hostId}:${id}`;
+    streams.set(key, emit);
+    return () => streams.delete(key);
+  };
+  if (request) mod.exports.GatewayClient.prototype.request = request;
+  mod.exports.activate({ extensionPath: path.dirname(file), subscriptions: [], workspaceState: {
+    get: (key, fallback) => prefs.get(key) ?? fallback,
+    async update(key, value) { prefs.set(key, value); },
+  } });
+  const webview = makeWebview();
+  sidebar.resolveWebviewView({ visible: true, webview, onDidDispose() {}, onDidChangeVisibility: disposable });
+  const open = (payload) => webview.receive({ type: "open_in_tab", payload });
+  const restore = async (sessionTab) => {
+    const panel = makePanel("pultOrch.sessionTab", "Restored");
+    await serializer.deserializeWebviewPanel(panel, { sessionTab });
+    return panel;
+  };
+  return { panels, prefs, webview, open, restore, streams };
+}
+
+function assertTabTone(panel, tone) {
+  const icons = path.join(__dirname, "../vscode-ext/icons");
+  assert.equal(panel.iconPath?.light, path.join(icons, `tab-${tone}-light.svg`));
+  assert.equal(panel.iconPath?.dark, path.join(icons, `tab-${tone}-dark.svg`));
+}
+
+test("The extension opens one editor per chat, restores it and can reopen it after closing", async () => {
+  const { panels, prefs, webview, open, restore } = vscodeTabsFixture();
+  await webview.receive({ type: "tabs_mode", payload: { enabled: true } });
+  assert.equal(prefs.get("tabsMode"), true);
+  await open({ sessionId: "s_first", title: "First session", status: "running" });
+  const initialIcon = panels[0].iconPath;
+  assertTabTone(panels[0], "working");
+  await open({ sessionId: "s_first" });
+  assert.equal(panels[0].iconPath, initialIcon);
+  assert.deepEqual(panels.map((p) => [p.type, p.title, p.reveals]), [["pultOrch.sessionTab", "First session", 1]]);
+  await open({ historyKey: "native:codex:outside-chat", title: "External" });
+  assertTabTone(panels[1], "ready");
+  await open({ historyKey: "native:codex:outside-chat" });
+  assert.equal(panels[1].reveals, 1);
+  await panels[1].webview.receive({ type: "tab_session", payload: {
+    sessionId: "s_external", historyKey: "native:codex:outside-chat", title: "Continued"
+  } });
+  await open({ sessionId: "s_external" });
+  assert.equal(panels.length, 2);
+  assert.equal(panels[1].title, "Continued");
+  panels[0].dispose();
+  await open({ sessionId: "s_first" });
+  assert.equal(panels.length, 3);
+  const restored = await restore({ sessionId: "s_restored", status: "error" });
+  assertTabTone(restored, "error");
+  await open({ sessionId: "s_restored" });
+  assert.equal(panels.length, 4);
+  assert.equal(restored.reveals, 1);
+  await open({});
+  const firstDraft = panels.at(-1);
+  assertTabTone(firstDraft, "stopped");
+  await open({});
+  assert.equal(firstDraft.reveals, 1, "an empty draft is reusable");
+  await firstDraft.webview.receive({ type: "tab_session", payload: { hasDraft: true } });
+  await open({});
+  const secondDraft = panels.at(-1);
+  assert.notEqual(secondDraft, firstDraft, "a draft with unsent content is preserved");
+  await secondDraft.webview.receive({ type: "tab_session", payload: { sessionId: "s_new", status: "starting" } });
+  assertTabTone(secondDraft, "working");
+  const workingIcon = secondDraft.iconPath;
+  await secondDraft.webview.receive({ type: "tab_session", payload: { sessionId: "s_new", status: "working" } });
+  assert.equal(secondDraft.iconPath, workingIcon);
+  await secondDraft.webview.receive({ type: "tab_session", payload: { sessionId: "s_new", status: "idle" } });
+  assertTabTone(secondDraft, "ready");
+  await open({});
+  assert.notEqual(panels.at(-1), secondDraft, "a session is never recycled as a draft");
+  const history = { historyKey: "native:codex:restored", hostId: "remote" };
+  const remote = await restore(history);
+  assertTabTone(remote, "ready");
+  await open(history);
+  assert.equal(remote.reveals, 1);
+  await remote.webview.receive({ type: "get_config", reqId: "restored-config" });
+  const restoredConfig = remote.webview.messages.find((m) => m.reqId === "restored-config").result;
+  assert.equal(restoredConfig.sessionTab.historyKey, history.historyKey);
+  assert.equal(restoredConfig.sessionTab.hostId, history.hostId);
+  await webview.receive({ type: "get_config", reqId: "sidebar-config" });
+  const sidebarConfig = webview.messages.find((m) => m.reqId === "sidebar-config").result;
+  assert.equal(sidebarConfig.selectedTab.hostId, history.hostId);
+  assert.equal(sidebarConfig.selectedTab.historyKey, history.historyKey);
+  await open({ ...history, hostId: "" });
+  assert.notEqual(panels.at(-1), remote);
+  assert.throws(() => ext.validateWebviewMessage({ type: "open_in_tab", payload: { historyKey: "native:codex:../bad" } }));
+});
+
+test("Chat tab SVGs use explicit theme colors and the same 16px dot", () => {
+  const colors = {
+    ready: { dark: "#3fb950", light: "#16713c" },
+    working: { dark: "#6fb3ff", light: "#075abb" },
+    waiting: { dark: "#d29922", light: "#8a5414" },
+    error: { dark: "#f85149", light: "#ad2a20" },
+    stopped: { dark: "#9aa3b2", light: "#6b7280" },
+  };
+  for (const [tone, themes] of Object.entries(colors)) {
+    for (const [theme, color] of Object.entries(themes)) {
+      const svg = fs.readFileSync(path.join(__dirname, `../vscode-ext/icons/tab-${tone}-${theme}.svg`), "utf8");
+      assert.match(svg, /viewBox="0 0 16 16"/);
+      assert.ok(svg.includes(`<circle cx="8" cy="8" r="5" fill="${color}"/>`));
+      assert.doesNotMatch(svg, /currentColor/i);
+    }
+  }
+});
+
+test("Chat tab message statuses are optional and limited to known values", () => {
+  for (const type of ["open_in_tab", "tab_session"]) {
+    assert.equal(ext.validateWebviewMessage({ type }).payload.status, "");
+    for (const status of ["", "idle", "starting", "working", "running", "awaiting_permission",
+      "waiting", "permission", "approval", "error", "stopped"]) {
+      assert.equal(ext.validateWebviewMessage({ type, payload: { status } }).payload.status, status);
+    }
+    for (const status of ["ready", "bogus", "../error", "working\n", {}, null, 1]) {
+      assert.throws(() => ext.validateWebviewMessage({ type, payload: { status } }));
+    }
+  }
+});
+
+test("Global SSE updates hidden chat tabs by stream host and seeds new or restored tabs", async () => {
+  const { panels, webview, streams, open, restore } = vscodeTabsFixture();
+  const id = "s_" + "1".repeat(32);
+  const unopenedId = "s_" + "2".repeat(32);
+  const restoreId = "s_" + "3".repeat(32);
+  const reportHost = (hostId) => webview.receive({
+    type: "sse_open", streamId: "st_" + hostId, payload: { sessionId: "global", hostId },
+  });
+  await open({ sessionId: id, hostId: "build", status: "idle" });
+  await open({ sessionId: id, status: "working" });
+  const [remote, local] = panels;
+  remote.visible = false;
+  remote.active = false;
+  await reportHost("build");
+  await reportHost(""); // The sidebar now selects a different host.
+  const emit = streams.get("build:global");
+  emit({ type: "snapshot", event_id: 1, epoch: "build_1", payload: {
+    through_event_id: 5,
+    sessions: [{ id, status: "working", last_event_id: 10 },
+      { id: unopenedId, status: "error" }, { id: restoreId, status: "idle" }],
+    pending_permissions: [{ session_id: id, request_id: "p_first" }],
+  } });
+  assertTabTone(remote, "waiting");
+  assertTabTone(local, "working");
+  await open({ sessionId: unopenedId, hostId: "build", status: "idle" });
+  assertTabTone(panels.at(-1), "error");
+  assertTabTone(await restore({ sessionId: restoreId, hostId: "build" }), "ready");
+  const update = (seq, status, last_event_id) => emit({
+    type: "session_updated", event_id: seq, epoch: "build_1", payload: { session: { id, status, last_event_id } },
+  });
+  update(4, "error", 9);
+  assertTabTone(remote, "waiting");
+  update(6, "idle", 11);
+  assertTabTone(remote, "ready");
+  emit({ type: "permission_request", event_id: 7, epoch: "build_1",
+    payload: { session_id: id, request_id: "p_second" } });
+  assertTabTone(remote, "waiting");
+  await remote.webview.receive({ type: "sse_open", streamId: "st_remote_session",
+    payload: { sessionId: id, hostId: "build", afterId: 11 } });
+  streams.get(`build:${id}`)({ type: "session_status", event_id: 15, epoch: "build_1", payload: { status: "idle" } });
+  emit({ type: "permission_request", event_id: 8, epoch: "build_1",
+    payload: { session_id: id, request_id: "p_delayed" } });
+  assertTabTone(remote, "ready", "older global requests must not roll back a newer session status");
+  emit({ type: "session_deleted", event_id: 9, epoch: "build_1", payload: { session_id: id } });
+  assertTabTone(remote, "stopped");
+  assertTabTone(local, "working");
+  remote.dispose();
+  await open({ sessionId: id, hostId: "build" });
+  assertTabTone(panels.at(-1), "stopped");
+});
+
+test("Session SSE updates a hidden tab without global SSE and skips historical statuses", async () => {
+  const id = "s_" + "4".repeat(32);
+  const hostId = "build";
+  const { panels, open, streams } = vscodeTabsFixture({
+    async request(_method, route) {
+      assert.equal(route, `/api/hosts/${hostId}/api/sessions/${id}`);
+      return { epoch: "build_1", session: { id, status: "working", last_event_id: 12 }, stream_after_event_id: 0 };
+    },
+  });
+  await open({ sessionId: id, hostId });
+  const panel = panels[0];
+  await panel.webview.receive({
+    type: "api_request", payload: { method: "GET", path: `/api/hosts/${hostId}/api/sessions/${id}` },
+  });
+  assertTabTone(panel, "working");
+  panel.visible = false;
+  panel.active = false;
+  panel.webview.postMessage = async () => false;
+  const subscribe = (afterId) => panel.webview.receive({
+    type: "sse_open", streamId: "st_session", payload: { sessionId: id, hostId, afterId },
+  });
+  await subscribe(0);
+  const emit = (type, event_id, payload) => streams.get(`${hostId}:${id}`)({
+    type, epoch: "build_1", event_id, payload,
+  });
+  emit("session_status", 7, { status: "error" });
+  emit("permission_request", 9, { request_id: "p_old" });
+  assertTabTone(panel, "working");
+  emit("status", 13, { status: "idle" });
+  assertTabTone(panel, "ready");
+  emit("permission_request", 14, { request_id: "p_current" });
+  assertTabTone(panel, "waiting");
+  await panel.webview.receive({ type: "tab_session", payload: {
+    sessionId: id, hostId, status: "idle", statusEventId: 13, statusEpoch: "build_1",
+  } });
+  assertTabTone(panel, "waiting");
+  await subscribe(14);
+  emit("session_status", 14, { status: "error" });
+  assertTabTone(panel, "waiting");
+  emit("session_status", 15, { status: "error" });
+  assertTabTone(panel, "error");
+  streams.get(`${hostId}:${id}`)({ type: "snapshot", epoch: "build_2", event_id: 0,
+    payload: { session: { id, status: "working", last_event_id: 4 }, stream_after_event_id: 0 } });
+  assertTabTone(panel, "working");
+  streams.get(`${hostId}:${id}`)({ type: "session_status", epoch: "build_2", event_id: 3, payload: { status: "idle" } });
+  assertTabTone(panel, "working");
+  streams.get(`${hostId}:${id}`)({ type: "session_status", epoch: "build_2", event_id: 5, payload: { status: "idle" } });
+  assertTabTone(panel, "ready");
+});
+
+test("The chat webview reports a status-only change without persisting it", async () => {
+  const f = chatFixture({ sessions: [{ id: "s_active", title: "Chat", status: "idle" }],
+    config: { view: "session", initialSessionId: "s_active" } });
+  await tick();
+  const savedTarget = f.saved.sessionTab;
+  assert.equal(f.reportedTab.status, "idle");
+  f.streams[0].emit({ type: "session_status", event_id: 1, payload: { status: "working" } });
+  assert.equal(f.reportedTab.status, "working");
+  assert.deepEqual(f.saved.sessionTab, savedTarget);
+  assert.equal(Object.hasOwn(f.saved.sessionTab, "status"), false);
 });
 
 test("A safety refusal rerouted by the gateway offers to open the linked Kimi chat", async () => {
@@ -3050,9 +3758,7 @@ test("End-to-end integration: GatewayClient & WebBridge against real Python 3.9 
     const match = await client.request("GET", "/api/search?q=smoke");
     assert.equal(match.items[0].session_id, sid);
     assert.equal(match.items[0].snippet, "E2E smoke");
-    const asleep = await wb.request("POST", `/api/sessions/${sid}/sleep`, {});
-    assert.equal(asleep.session.sleeping, 1);
-    assert.ok(asleep.session.slept_at);
+    await assert.rejects(() => wb.request("POST", `/api/sessions/${sid}/sleep`, {}), (err) => err.status === 409);
 
     const patched = await client.request("PATCH", `/api/sessions/${sid}`, { title: "E2E updated", mode: "workspace" });
     assert.equal(patched.session.title, "E2E updated");
@@ -3063,6 +3769,9 @@ test("End-to-end integration: GatewayClient & WebBridge against real Python 3.9 
       mode: "plan",
     });
     assert.ok(handed.session && handed.session.id.startsWith("s_") && handed.session.provider === "antigravity");
+    const asleep = await wb.request("POST", `/api/sessions/${handed.session.id}/sleep`, {});
+    assert.equal(asleep.session.sleeping, 1);
+    assert.ok(asleep.session.slept_at);
     await client.request("DELETE", `/api/sessions/${handed.session.id}`);
 
     const ticket = await client.request("POST", `/api/sessions/${sid}/stream-ticket`, {});
@@ -3183,4 +3892,226 @@ test("Auto routing mode selects provider/model/effort via /api/route and shows c
   assert.equal(provider.value, "codex");
   assert.match(elements.get("banner").textContent, /Автовыбор: Codex · gpt-6\.2-sol \(max\)/);
   assert.match(elements.get("banner").textContent, /Контроль подхода: Antigravity/);
+});
+
+test("openFileInEditor opens PNG/media via vscode.open and text files via openTextDocument", async () => {
+  assert.equal(ext.isNonTextFilePath("C:\\tmp\\shot.PNG"), true);
+  assert.equal(ext.isNonTextFilePath("C:\\tmp\\doc.pdf"), true);
+  assert.equal(ext.isNonTextFilePath("C:\\tmp\\app.js"), false);
+
+  const calls = [];
+  const fakeVscode = {
+    Uri: { file: (p) => ({ fsPath: p }) },
+    Position: class { constructor(l, c) { this.line = l; this.character = c; } },
+    Range: class { constructor(a, b) { this.start = a; this.end = b; } },
+    commands: {
+      executeCommand: async (cmd, uri, opts) => { calls.push({ kind: "cmd", cmd, path: uri.fsPath, opts }); },
+    },
+    workspace: {
+      openTextDocument: async (uri) => {
+        calls.push({ kind: "openText", path: uri.fsPath });
+        if (uri.fsPath.endsWith(".bin")) {
+          throw new Error("Похоже, что файл является двоичным и не может быть открыт как текст");
+        }
+        return { uri };
+      },
+    },
+    window: {
+      showTextDocument: async (doc, opts) => { calls.push({ kind: "showText", path: doc.uri.fsPath, opts }); },
+    },
+  };
+
+  await ext.openFileInEditor(fakeVscode, "C:\\_ui_proto\\v1-home-desktop.png");
+  assert.deepEqual(calls, [{ kind: "cmd", cmd: "vscode.open", path: "C:\\_ui_proto\\v1-home-desktop.png", opts: { preview: false } }]);
+
+  calls.length = 0;
+  await ext.openFileInEditor(fakeVscode, "C:\\app\\main.js", 12);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].kind, "openText");
+  assert.equal(calls[1].kind, "showText");
+  assert.equal(calls[1].opts.selection.start.line, 11);
+
+  calls.length = 0;
+  await ext.openFileInEditor(fakeVscode, "C:\\data\\blob.bin");
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].kind, "openText");
+  assert.equal(calls[1].kind, "cmd");
+  assert.equal(calls[1].cmd, "vscode.open");
+});
+
+test("renderMarkdown decodes percent-encoded file URIs (%20, %3A) and linkifies relative PNG paths", () => {
+  const html1 = render.renderMarkdown("[shot](file:///C:/Sample%20Project/shot.PNG#L10)");
+  assert.match(html1, /data-file-path="C:\/Sample Project\/shot\.PNG"/);
+  assert.match(html1, /data-file-line="10"/);
+
+  const html2 = render.renderMarkdown("[win](file:///c%3A/claude_sandbox/_ui_proto/v1.png)");
+  assert.match(html2, /data-file-path="c:\/claude_sandbox\/_ui_proto\/v1\.png"/);
+
+  const html3 = render.renderMarkdown("Смотри превью `pics/shot.png` и previews/home.PNG");
+  assert.match(html3, /data-file-path="pics\/shot\.png"/);
+  assert.match(html3, /data-file-path="previews\/home\.PNG"/);
+
+  const html4 = render.renderMarkdown("[bad](javascript:alert(1))");
+  assert.ok(!html4.includes("data-file-path"));
+  assert.ok(!html4.includes("javascript:"));
+});
+
+test("draftTitle cleans UUIDs, paths, and whitespace while preserving task keys", () => {
+  const title = render.draftTitle("PROJ-42  проверь C:\\work\\src\\app.js (сессия 784af8f3-55fc-4fd0-9450-95b2af8e12fd)");
+  assert.equal(title, "PROJ-42 проверь app.js");
+});
+
+test("Gateway spawn preserves explicit Pult configuration, discovers a data owner or sibling, and runs standalone", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "orch-spawn-env-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const gatewayDir = path.join(tmp, "orchestra-chat");
+  const plain = path.join(tmp, "independent", ".local", "orch-gateway");
+  const owner = path.join(tmp, "data-owner"), sibling = path.join(tmp, "pult");
+  const data = path.join(owner, ".local", "orch-gateway");
+  const env = { ...process.env };
+  delete env.ORCH_PULT_DIR;
+  fs.mkdirSync(gatewayDir);
+  const file = path.join(__dirname, "../vscode-ext/extension.js");
+  const extensionRequire = require("node:module").createRequire(file);
+  let spawned;
+  const mod = { exports: {} };
+  vm.runInNewContext(fs.readFileSync(file, "utf8"), {
+    module: mod, process: { env }, setTimeout(fn) { fn(); },
+    require: (name) => name === "child_process" ? { spawn(_exe, args, opts) {
+      spawned = { args, ...opts }; return { pid: 1, unref() {} };
+    } } : extensionRequire(name),
+  });
+  async function spawnedPult(dataDir) {
+    const client = new mod.exports.GatewayClient({ pultDir: gatewayDir, dataDir, autoStart: true });
+    let running = false;
+    client.checkHealth = async () => { const previous = running; running = true; return previous; };
+    assert.equal(await client.ensureRunning(), true);
+    assert.equal(spawned.cwd, gatewayDir);
+    assert.equal(spawned.env.ORCH_DATA_DIR, dataDir);
+    assert.equal(spawned.args.at(-1), dataDir);
+    return spawned.env.ORCH_PULT_DIR;
+  }
+  assert.equal(await spawnedPult(plain), undefined);
+  fs.mkdirSync(sibling);
+  fs.writeFileSync(path.join(sibling, "pult_usage.py"), "");
+  assert.equal(await spawnedPult(plain), sibling);
+  const cache = path.join(owner, ".local", "orchestra", "global-usage.json");
+  fs.mkdirSync(path.dirname(cache), { recursive: true });
+  fs.writeFileSync(cache, "{}");
+  assert.equal(await spawnedPult(data), owner);
+  fs.unlinkSync(cache);
+  fs.writeFileSync(path.join(owner, "pult_usage.py"), "");
+  assert.equal(await spawnedPult(data), owner);
+  env.ORCH_PULT_DIR = path.join(tmp, "explicit");
+  assert.equal(await spawnedPult(data), env.ORCH_PULT_DIR);
+});
+
+test("GatewayClient.restart respects active_sessions confirmation and checkGatewayCompatibility detects mismatches", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "orch-compat-test-"));
+  const dataDir = path.join(tmp, "orch-gateway");
+  fs.mkdirSync(dataDir, { recursive: true });
+  const tokenPath = path.join(dataDir, "orch-gateway.token");
+
+  const client = new ext.GatewayClient({ port: 47452, pultDir: tmp, dataDir, tokenPath, autoStart: false });
+  assert.equal(client.checkGatewayCompatibility({ ok: true, design_mode: true, data_dir: dataDir }).compatible, false);
+
+  fs.writeFileSync(tokenPath, "tok_test_1234", "utf8");
+  assert.equal(client.checkGatewayCompatibility({ ok: true, service: "orch-gateway" }).compatible, false);
+  assert.equal(client.checkGatewayCompatibility({ ok: true, design_mode: true, data_dir: path.join(tmp, "other") }).compatible, false);
+  assert.equal(client.checkGatewayCompatibility({ ok: true, design_mode: true, data_dir: dataDir }).compatible, true);
+  const alias = path.join(tmp, "via-link");
+  fs.symlinkSync(dataDir, alias, process.platform === "win32" ? "junction" : "dir");
+  assert.equal(client.checkGatewayCompatibility({ ok: true, design_mode: true, data_dir: alias }).compatible, true);
+
+  let confirmCalls = 0;
+  client.checkHealthDetail = async () => ({ ok: true, service: "orch-gateway", pid: 999999, active_sessions: 3 });
+  const restarted = await client.restart({
+    confirmActive: async (count) => {
+      confirmCalls += 1;
+      assert.equal(count, 3);
+      return false;
+    },
+  });
+  assert.equal(confirmCalls, 1);
+  assert.equal(restarted, false);
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+test("validateWebviewMessage accepts tab_session, tabs_mode and extended remote routes", () => {
+  const tabMsg = ext.validateWebviewMessage({
+    type: "tab_session",
+    reqId: "r1",
+    payload: { sessionId: "s_1234567890abcdef1234567890abcdef", historyKey: "", title: "Тест", hostId: "vds" },
+  });
+  assert.equal(tabMsg.payload.title, "Тест");
+  assert.equal(tabMsg.payload.hostId, "vds");
+  assert.equal(ext.validateWebviewMessage({ type: "tabs_mode", reqId: "r2", payload: { enabled: true } }).payload.enabled, true);
+  assert.equal(ext.validateApiPath("/api/hosts/vds/api/settings", "PATCH"), "/api/hosts/vds/api/settings");
+  assert.equal(ext.validateApiPath("/api/hosts/vds/api/chat-layout", "GET"), "/api/hosts/vds/api/chat-layout");
+  const remoteReview = "/api/hosts/vds/api/sessions/s_" + "a".repeat(32) + "/review";
+  assert.equal(ext.validateApiPath(remoteReview, "POST"), remoteReview);
+  assert.throws(() => ext.validateApiPath(remoteReview, "GET"));
+});
+
+test("Auto-compact threshold selector loads, saves preset and custom values, and syncs via global SSE", async () => {
+  let saved = { auto_compact_tokens: 350000 };
+  const f = chatFixture({
+    sessions: [{ id: "s_agy", provider: "antigravity", title: "Chat", status: "idle", context_tokens: 200000, context_chars: 700000 }],
+    request(method, route, body) {
+      if (route !== "/api/settings") return;
+      if (method === "PATCH") saved = { auto_compact_tokens: body.auto_compact_tokens };
+      return saved;
+    },
+  });
+  await tick();
+  const sel = f.get("sel-auto-compact");
+  assert.equal(sel.value, "350000");
+  assert.match(f.get("meta-context").title, /автосжатие: 350k/);
+
+  sel.value = "200000";
+  sel.handlers.get("change")();
+  await tick();
+  assert.equal(saved.auto_compact_tokens, 200000);
+  assert.equal(sel.value, "200000");
+
+  sel.value = "custom";
+  sel.handlers.get("change")();
+  assert.equal(f.get("compact-custom").hidden, false);
+  f.get("input-auto-compact").value = "275";
+  f.get("btn-auto-compact-save").handlers.get("click")();
+  await tick();
+  assert.equal(saved.auto_compact_tokens, 275000);
+  assert.equal(sel.value, "275000");
+  assert.equal(f.get("compact-custom").hidden, true);
+
+  f.global({ type: "snapshot", event_id: 1, payload: { through_event_id: 1, sessions: [], settings: { auto_compact_tokens: 300000 } } });
+  assert.equal(sel.value, "300000");
+  f.global({ type: "settings_updated", event_id: 2, payload: { auto_compact_tokens: 0 } });
+  assert.equal(sel.value, "0");
+});
+
+test("Switching to a cached-offline remote host marks it online immediately after /api/health succeeds", async () => {
+  const hosts = [
+    { host_id: "local", label: "Локальный", local: true, online: true, attention_count: 1 },
+    { host_id: "vds-sg", label: "SG VDS", local: false, online: false, attention_count: null },
+  ];
+  const f = chatFixture({
+    kind: "vscode",
+    hosts,
+    request(method, route) {
+      if (method === "GET" && route === "/api/health") {
+        return { ok: true, service: "orch-gateway", epoch: "g_remote", attention_count: 2 };
+      }
+    },
+  });
+  await tick();
+  const sel = f.get("web-host");
+  assert.equal(sel.value, "local");
+  assert.match(sel.children[1].textContent, /Нет связи/);
+
+  sel.value = "vds-sg";
+  sel.handlers.get("change")({ currentTarget: sel });
+  await tick();
+  assert.equal(sel.dataset.online, "true");
+  assert.match(sel.title, /SG VDS · В сети · Требуют внимания: 2/);
 });

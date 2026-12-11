@@ -113,6 +113,8 @@ class MockChrome:
                     if method == "Browser.close":
                         owner.exited.set()
                         return
+                    if method == "DOM.getDocument":
+                        result = {"root": {"nodeName": "#document", "children": []}}
                     if method == "Page.getFrameTree":
                         result = {"frameTree": {"frame": {"id": "root"}}}
                     if method == "Page.navigate":
@@ -225,6 +227,13 @@ if role == "codex":
             error = {"message": "Request blocked (" + info + ")", "codexErrorInfo": info}
             event("error", turnId=tid, willRetry=False, error=error)
             event("turn/completed", turn={"id": tid, "status": "failed", "error": error})
+            return
+        if prompt.startswith("Review solution"):
+            item("item/completed", "agentMessage", "item_2", text="Готовое решение: 2 + 2 = 4.")
+            turn = {"id": tid, "status": "completed"}
+            if prompt == "Review solution failed":
+                turn.update(status="failed", error={"message": "Контрольная ошибка Codex"})
+            event("turn/completed", turn=turn)
             return
         item("item/completed", "agentMessage", "item_2",
              text="Ответ " + prompt + " private-fake-pult-value sk-example_fake_secret_123456789")
@@ -376,13 +385,12 @@ elif role == "kimi":
     calls = []
     options = [
         {"type": "select", "id": "mode", "currentValue": "default",
-         "options": [{"value": "default"}, {"value": "plan"}]},
+         "options": [{"value": "default"}, {"value": "plan"}, {"value": "auto"}]},
         {"type": "select", "id": "model", "currentValue": "other",
          "options": [{"value": "other"}, {"value": "kimi-code/k3.1-pro"}]},
     ]
-    if (root / "kimi-thinking").exists():
-        options.append({"type": "select", "id": "thinking", "currentValue": "high",
-                        "options": [{"value": "low"}, {"value": "high"}, {"value": "max"}]})
+    options.append({"type": "select", "id": "thinking", "currentValue": "high",
+                    "options": [{"value": "low"}, {"value": "high"}, {"value": "max"}]})
     for line in sys.stdin:
         req = json.loads(line)
         method, params = req["method"], req["params"]
@@ -420,15 +428,15 @@ elif role == "kimi":
             raise AssertionError(method)
         emit({"jsonrpc": "2.0", "id": req["id"], "result": result})
 else:
-    assert args == ["acp"]
-    record("acp-pid.json", {"pid": os.getpid()})
+    assert args in (["acp"], ["acp", "--dangerously-skip-permissions"])
+    record("acp-pid.json", {"pid": os.getpid(), "argv": args})
     sid = "session-fake-acp"
     mode = "default"
     prompt_id = None
     scenario = ""
     permission_fixtures = json.loads((root / "agy-permissions.json").read_text(encoding="utf-8"))
     settings = {"sessionId": sid,
-                "modes": {"currentModeId": "default", "availableModes": [{"id": "default"}, {"id": "plan"}]},
+                "modes": {"currentModeId": "default", "availableModes": [{"id": v} for v in ("default", "auto", "accept-edits", "plan")]},
                 "models": {"currentModelId": "gemini-4-neon-low",
                            "availableModels": [{"modelId": model} for model in (
                                "gemini-4-neon-low", "gemini-4-neon-high", "gemini-4-neon-xhigh",
@@ -463,6 +471,7 @@ else:
         elif method == "session/prompt":
             prompt_id = ident
             prompt = req["params"]["prompt"][0]["text"]
+            record("acp-prompt.json", {"mode": mode, "prompt": prompt})
             scenario = prompt if prompt in permission_fixtures or prompt in (
                 "empty timeout", "empty rejection", "empty rejection cancelled", "empty tool failure",
                 "partial timeout", "partial rejection",
@@ -533,6 +542,109 @@ def wait_for(condition, timeout=7):
 
 
 class GatewayTests(unittest.TestCase):
+    def test_data_directory_from_environment_and_health_contract(self):
+        app = self.server.app
+        health = self.api("GET", "/api/health", auth=False)[1]
+        self.assertEqual(health["data_dir"], str(self.data_dir))
+        self.assertEqual(set(health["capabilities"]), {"design_mode", "worktree", "settings", "chat_layout"})
+        self.assertTrue({"ok", "service", "version", "pid", "active_sessions", "epoch", "host_id", "design_mode"} <= health.keys())
+        separate = self.root / "separate"
+        separate.mkdir()
+        (separate / "hosts.json").write_text('{"peer":{"url":"http://127.0.0.1:12","token":"fake-remote"}}')
+        env = {**self.env, "ORCH_DATA_DIR": str(separate), "ORCH_HOST_ID": "separate"}
+        with patch("gateway.server.clean_droid_settings"), GatewayServer(
+                0, locks_dir=self.lock_dir, local=self.local, environ=env, home=self.root,
+                command=self.command, quota_factory=self.quota_factory) as other:
+            self.assertEqual(other.app.health()["data_dir"], str(separate))
+            self.assertEqual(other.app.health()["host_id"], "separate")
+            self.assertEqual(set(other.app.remote_hosts), {"peer"})
+            self.assertNotEqual(other.app.token, app.token)
+            self.assertTrue(all((separate / name).exists() for name in
+                                ("state.db", "gateway.lock", "orch-gateway.token", "uploads")))
+            from gateway import __main__ as cli
+            with patch.dict(os.environ, ORCH_DATA_DIR=str(separate)), patch.object(cli, "GatewayServer") as server:
+                for args, want in (([], separate), (["--data-dir", str(self.data_dir)], self.data_dir)):
+                    self.assertEqual(cli.main(["serve", "--port", "0", *args]), 0)
+                    self.assertEqual(cli.data_directory(server.call_args.args[1]), want)
+
+    def test_settings_and_layout_emit_global_events(self):
+        conn, stream = self.conn("GET", "/api/events")
+        with closing(conn), stream:
+            snap = self.receive(stream)["payload"]
+            self.assertEqual(snap["settings"], {"auto_compact_tokens": 0})
+            self.assertEqual(snap["chat_layout"]["revision"], 0)
+            settings = self.api("PATCH", "/api/settings", {"auto_compact_tokens": 100000})[1]
+            event = self.receive(stream)
+            self.assertEqual((event["type"], event["payload"]), ("settings_updated", settings))
+            layout = self.api("POST", "/api/chat-groups", {"title": "Work"})[1]
+            event = self.receive(stream)
+            self.assertEqual((event["type"], event["payload"]), ("chat_layout", layout))
+        self.stop_server()
+        self.start_server()
+        self.assertEqual(self.detail("/api/settings"), settings)
+
+    def test_first_message_titles_backfill_and_manual_rename(self):
+        manager = self.server.app.manager
+        title = "Разбор настройки шлюза"
+        manager.title_generator = Mock(return_value=title)
+        route = self.create(title="Черновик первого запроса")
+        self.send(route, "Проверить параметры в каталоге")
+        wait_for(lambda: self.detail(route)["session"]["title_source"] == "generated")
+        self.assertEqual(self.detail(route)["session"]["title"], title)
+        self.assertEqual(manager.title_generator.call_count, 1)
+        self.status(route, "idle")
+        other = self.create()
+        sid = other.rsplit("/", 1)[-1]
+        with manager.store.transaction():
+            manager.store.message(sid, "user", "Прежний запрос о заголовках")
+        self.api("PATCH", route, {"title": "Выбранное название"})
+        manager.start_title_backfill(delay=0)
+        wait_for(lambda: self.detail(other)["session"]["title"] == title)
+        self.assertEqual(self.detail(route)["session"]["title"], "Выбранное название")
+
+    def test_sleep_rejects_per_turn_clients(self):
+        for provider in ("codex", "kimi", "claude"):
+            route = self.create(provider)
+            result, body, _ = self.api("POST", route + "/sleep")
+            self.assertEqual(result, 409, body)
+            self.assertIn("ACP", body["error"])
+            self.assertEqual(self.detail(route)["session"]["sleeping"], 0)
+
+    def test_archive_trash_and_snapshot_group_worktrees_by_project_root(self):
+        store = self.server.app.store
+        sid = self.create().rsplit("/", 1)[-1]
+        with store.transaction():
+            store.db.execute("UPDATE sessions SET cwd=?,worktree_repo_root=? WHERE id=?",
+                             (str(self.root / "checkout"), str(self.work), sid))
+            store.patch(sid, {"archived": 1})
+        suffix = "/api/sessions?" + urlencode({"cwd": str(self.work)})
+        for name in ("archived", "deleted"):
+            if name == "deleted":
+                self.api("POST", "/api/sessions/" + sid + "/trash")
+            with store.changed:
+                snap = store.global_snapshot()["payload"]
+            self.assertEqual(snap[name + "_by_cwd"], {str(self.work): 1})
+            self.assertEqual(snap[name + "_count"], self.detail(suffix)[name + "_count"])
+
+    def test_nested_handoff_and_live_peer_in_project_subfolder(self):
+        sub = self.work / "sub"
+        sub.mkdir()
+        parent = self.create().rsplit("/", 1)[-1]
+        child = self.create(parent_session_id=parent, link_kind="peer", cwd=str(sub)).rsplit("/", 1)[-1]
+        code, handoff, _ = self.api("POST", "/api/sessions/" + child + "/handoff", {"provider": "claude"})
+        self.assertEqual(code, 201)
+        leaf = handoff["session"]["id"]
+        self.peer_links.write_text(json.dumps({"event": "start", "run_id": "pr_subdir_live", "child_provider": "codex",
+            "parent_gateway_id": leaf, "parent_provider": "claude", "mode": "task", "cwd": str(sub),
+            "pid": os.getpid(), "started_at": iso(time.time())}) + "\n", encoding="utf-8")
+        query = "?" + urlencode({"cwd": str(self.work)})
+        page = self.detail("/api/sessions" + query)
+        parents = {row["id"]: row["parent_gateway_id"] for row in page["sessions"]}
+        self.assertEqual((parents[leaf], parents[child]), (child, parent))
+        for page in (page, self.detail("/api/history" + query)):
+            self.assertTrue(any(r["run_id"] == "pr_subdir_live" and r["pid"] == os.getpid()
+                                for r in page["active_peer_runs"]))
+
     def test_design_origin_is_explicit_and_rejects_non_http_and_ambiguous_urls(self):
         for url in ("file:///C:/tmp/a.html", "chrome://settings", "javascript:alert(1)",
                     "http://localhost\\@example.test", "http://password@localhost"):
@@ -1003,6 +1115,131 @@ class GatewayTests(unittest.TestCase):
             with self.subTest(error=error):
                 self.assertIsNone(codex_refusal(error))
 
+    def test_chat_layout_moves_native_placement_and_persists_through_restart(self):
+        route = self.create()
+        sid = route.split('/')[-1]
+        layout_path, group_path = "/api/chat-layout", "/api/chat-groups"
+        status, layout, _ = self.api("POST", group_path, {"title": "Работа", "chat_key": "native:codex:thread-organized"})
+        self.assertEqual(status, 201)
+        group_id = next(iter(layout["groups"]))
+        status, layout, _ = self.api("PATCH", layout_path, {"chat_key": "native:codex:thread-organized", "pinned": True})
+        self.assertEqual(status, 200)
+        original = layout["placements"]["native:codex:thread-organized"]
+        self.assertEqual(original["group_id"], group_id)
+        with self.server.app.store.transaction():
+            self.server.app.store.native(sid, "thread-organized")
+        status, layout, _ = self.api("PATCH", group_path + "/" + group_id, {"title": "Проект"})
+        self.assertEqual(status, 200)
+        self.assertEqual(layout["placements"], {"gw:" + sid: original})
+        self.assertEqual(self.api("POST", group_path, {"title": "проект"})[0], 409)
+        self.stop_server()
+        self.start_server()
+        self.assertEqual(self.api("GET", layout_path)[1], layout)
+        status, after, _ = self.api("DELETE", group_path + "/" + group_id)
+        self.assertEqual(status, 200)
+        self.assertEqual(after["groups"], {})
+        self.assertEqual(after["placements"], {"gw:" + sid: {"pinned_at": original["pinned_at"]}})
+        self.assertTrue(self.detail(route)["session"])
+        status, after, _ = self.api("PATCH", layout_path, {"chat_key": "native:codex:thread-organized", "pinned": False})
+        self.assertEqual((status, after["placements"]), (200, {}))
+
+    def test_chat_layout_persists_dismissal_of_native_peer_errors(self):
+        path = "/api/chat-layout"
+        key = "native:codex:external-thread"
+        status, _, _ = self.api("PATCH", path, {"chat_key": key, "dismiss_peer_errors": "true"})
+        self.assertEqual(status, 400)
+        status, layout, _ = self.api("PATCH", path, {"chat_key": key, "dismiss_peer_errors": True, "pinned": True})
+        self.assertEqual(status, 200)
+        placement = layout["placements"][key]
+        self.assertTrue(placement["pinned_at"])
+        self.assertTrue(placement["peer_errors_dismissed_at"])
+        self.stop_server()
+        self.start_server()
+        self.assertEqual(self.api("GET", path)[1], layout)
+
+    def test_antigravity_modes_switch_on_existing_chat_and_handoff(self):
+        self.native_journals()
+        source = self.create("codex", "default", model="gpt-6.2-sol", effort="max")
+        self.assertEqual(self.send(source, "hello")[0], 202)
+        self.status(source, "idle")
+        status, handed, _ = self.api("POST", source + "/handoff", {
+            "provider": "antigravity",
+            "model": "gemini-4-neon",
+            "effort": "xhigh",
+            "mode": "accept-edits",
+        })
+        self.assertEqual(status, 201)
+        session = handed["session"]
+        self.assertEqual((session["provider"], session["model"], session["effort"], session["mode"]),
+                         ("antigravity", "gemini-4-neon", "xhigh", "accept-edits"))
+        route = "/api/sessions/" + session["id"]
+        previous_pid = None
+        for mode, acp_mode, expect_skip in (
+            ("accept-edits", "accept-edits", False),
+            ("default", "auto", False),
+            ("bypass", "auto", True),
+            ("manual", "default", False),
+            ("plan", "plan", False),
+        ):
+            if mode != "accept-edits":
+                self.assertEqual(self.api("PATCH", route, {"mode": mode})[0], 200)
+            self.assertEqual(self.send(route, f"turn-{mode}", key=f"k-{mode}")[0], 202)
+            self.status(route, "idle")
+            self.assertEqual(self.fixture("acp-prompt.json")["mode"], acp_mode)
+            self.assertEqual(self.fixture("acp-model.json")["model"], "gemini-4-neon-xhigh")
+            pid_info = self.fixture("acp-pid.json")
+            self.assertEqual("--dangerously-skip-permissions" in pid_info["argv"], expect_skip)
+            if mode in ("bypass", "manual"):
+                self.assertNotEqual(pid_info["pid"], previous_pid)
+            previous_pid = pid_info["pid"]
+        status, handed, _ = self.api("POST", route + "/handoff", {"provider": "claude"})
+        self.assertEqual((status, handed["session"]["mode"]), (201, "plan"))
+
+    def test_user_attention_survives_model_replies_in_a_peer_chat(self):
+        from gateway.process import ClientError
+
+        started, release = threading.Event(), threading.Event()
+
+        def fake(command, env, session, turn, prompt):
+            if prompt == "Model work":
+                started.set()
+                release.wait(5)
+            if prompt == "Failed work":
+                raise ClientError("fixture error")
+            turn.emit_delta("text_delta", "Fixture reply")
+
+        parent = self.create()
+        child = self.create(link_kind="peer", parent_session_id=parent.rsplit("/", 1)[-1])
+        with patch.dict("gateway.manager.PRINT_CLIENTS", {"codex": fake}):
+            self.assertEqual(self.send(child, "Model work", "model-work")[0], 202)
+            self.assertTrue(started.wait(3))
+            code, response, _ = self.api("POST", child + "/messages", {
+                "text": "User work", "idempotency_key": "user-work", "delivery": "queue", "for_user": True,
+            })
+            self.assertEqual((code, response["queued"]), (202, True))
+            self.assertFalse(self.detail(child)["session"]["reply_for_user"])
+            release.set()
+            reply = wait_for(lambda: self.detail(child)["session"]["user_reply_event_id"])
+            self.assertTrue(self.detail(child)["session"]["reply_for_user"])
+            self.assertEqual(self.send(child, "More model work", "more-model-work")[0], 202)
+            session = self.status(child, "idle")["session"]
+            self.assertGreater(session["unread_reply_event_id"], reply)
+            self.assertTrue(session["reply_for_user"])
+            self.assertEqual(self.detail("/api/health")["attention_count"], 1)
+            code, response, _ = self.api("PATCH", child, {"read_reply_event_id": reply})
+            self.assertEqual(code, 200)
+            self.assertFalse(response["session"]["reply_for_user"])
+            self.assertEqual(response["session"]["unread_reply_event_id"], session["unread_reply_event_id"])
+            self.assertEqual(self.detail("/api/health")["attention_count"], 0)
+
+            for audience in (False, True):
+                code, _, _ = self.api("POST", child + "/messages", {
+                    "text": "Failed work", "idempotency_key": str(audience), "for_user": audience,
+                })
+                self.assertEqual(code, 202)
+                self.assertIs(self.status(child, "error")["session"]["error_for_user"], audience)
+                self.assertEqual(self.detail("/api/health")["attention_count"], int(audience))
+
     def test_queue_fifo_and_redaction(self):
         started, release = threading.Event(), threading.Event()
         prompts = []
@@ -1204,7 +1441,8 @@ class GatewayTests(unittest.TestCase):
             manager.store.message(sid, "user", "previous question")
         prompts = []
         class FakeAcp:
-            def __init__(self, *args):
+            def __init__(self, *args, skip_permissions=False):
+                self.skip_permissions = skip_permissions
                 self.child = type("Child", (), {"running": True})()
             def close(self):
                 pass
@@ -1222,6 +1460,9 @@ class GatewayTests(unittest.TestCase):
         self.assertIn("current", prompts[0])
 
     def setUp(self):
+        stub_title = patch("gateway.titler.generate_title", return_value="")
+        stub_title.start()
+        self.addCleanup(stub_title.stop)
         self.temp = tempfile.TemporaryDirectory(prefix="gateway-test-")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve()
@@ -1292,6 +1533,22 @@ class GatewayTests(unittest.TestCase):
             self.assertTrue(str(default).isascii())
             self.assertEqual(default, Path(repo.anchor) / "orch-wt")
 
+    def test_worktree_git_hides_console_window_on_windows(self):
+        seen = {}
+
+        def fake_run(cmd, **kwargs):
+            seen.update(kwargs)
+            kwargs["stdout"].write(b"ok\n")
+            return type("Completed", (), {"returncode": 0})()
+
+        with patch.object(worktree.subprocess, "run", side_effect=fake_run):
+            out = worktree.git(self.work, "rev-parse", "--show-toplevel")
+        self.assertEqual(out, b"ok\n")
+        if os.name == "nt":
+            self.assertEqual(seen.get("creationflags"), subprocess.CREATE_NO_WINDOW)
+        else:
+            self.assertNotIn("creationflags", seen)
+
     def test_worktree_create_project_scope_opt_in_and_safe_removal(self):
         base = self.git_workspace()
         (self.work / ".env").write_text("fixture only", encoding="utf-8")
@@ -1332,7 +1589,24 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(code, 409, response)
         self.assertEqual(response["blockers"], {"active": False, "dirty_files": ["readme.txt"],
                          "untracked_files": ["new.txt", ".env"], "unmerged_commits": [unmerged]})
-        code, response, _ = self.api("POST", route + "/worktree/remove", {"force": True})
+        token = response["confirm_token"]
+        self.assertRegex(token, r"^[a-f0-9]{64}$")
+        self.assertEqual(self.api("POST", route + "/worktree/remove", {"force": True})[:2], (409, response))
+        (checkout / "readme.txt").write_text("edited after the dialog opened", encoding="utf-8")
+        code, changed, _ = self.api("POST", route + "/worktree/remove", {"force": True, "confirm_token": token})
+        self.assertEqual(code, 409)
+        self.assertNotEqual(changed["confirm_token"], token)
+        self.assertTrue(checkout.exists())
+        process = Mock()
+        process.close.side_effect = (checkout / "last-save.txt").touch
+        self.server.app.manager.acp[session["id"]] = process
+        code, flushed, _ = self.api("POST", route + "/worktree/remove",
+                                    {"force": True, "confirm_token": changed["confirm_token"]})
+        self.assertEqual(code, 409)
+        self.assertIn("last-save.txt", flushed["blockers"]["untracked_files"])
+        self.assertNotEqual(flushed["confirm_token"], changed["confirm_token"])
+        code, response, _ = self.api("POST", route + "/worktree/remove",
+                                     {"force": True, "confirm_token": flushed["confirm_token"]})
         self.assertEqual(code, 200, response)
         self.assertEqual(response["session"]["worktree_path"], "")
         self.assertFalse(checkout.exists())
@@ -1357,7 +1631,7 @@ class GatewayTests(unittest.TestCase):
             self.assertTrue(response["blockers"]["active"])
             self.assertEqual(self.api("POST", route + "/interrupt")[0], 200)
             self.status(route, "stopped")
-        self.assertEqual(self.api("POST", route + "/worktree/remove", {"force": True})[0], 200)
+        self.assertEqual(self.api("POST", route + "/worktree/remove")[0], 200)
 
     def test_race_launches_isolated_candidates_from_one_sha_and_rolls_back(self):
         base = self.git_workspace()
@@ -1432,7 +1706,8 @@ class GatewayTests(unittest.TestCase):
         self.assertTrue(self.api("POST", route + "/diff/comment", body)[1]["duplicate"])
         result = self.status(route, "idle")
         self.assertIn('"readme.txt:3" (новая строка)\n   Use a clearer message.', result["messages"][0]["text"])
-        self.assertEqual(self.api("POST", route + "/worktree/remove", {"force": True})[0], 200)
+        token = self.api("POST", route + "/worktree/remove")[1]["confirm_token"]
+        self.assertEqual(self.api("POST", route + "/worktree/remove", {"force": True, "confirm_token": token})[0], 200)
         plain_route = self.create()
         (self.work / "readme.txt").write_text("ordinary edit\nkeep\n", encoding="utf-8")
         code, diff, _ = self.api("GET", plain_route + "/diff")
@@ -1637,6 +1912,67 @@ class GatewayTests(unittest.TestCase):
         self.assertIn("[REDACTED]", sql)
         self.assertIn("[REDACTED]", json.dumps(data))
 
+    def test_codex_review_starts_one_linked_read_only_chat_with_the_selected_answer(self):
+        route = self.create(task_key="INF-118")
+        self.assertEqual(self.send(route, "Earlier context")[0], 202)
+        earlier = self.status(route, "idle")["review_message_id"]
+        self.assertEqual(self.send(route, "Review solution with an attachment", "review-source", attachments=[
+            {"type": "file", "path": "private-notes.txt"}])[0], 202)
+        source = self.status(route, "idle")
+        assistant = source["messages"][-1]
+        self.assertEqual(source["review_message_id"], assistant["id"])
+        self.assertEqual(self.events(route)[-1]["payload"]["review_message_id"], assistant["id"])
+        self.assertEqual(self.api("POST", route + "/review", {"message_id": earlier})[0], 409)
+        self.assertIsNone(self.fixture("acp-prompt.json"))
+
+        params = {"message_id": assistant["id"]}
+        status, body, _ = self.api("POST", route + "/review", params)
+        review = body["session"]
+        self.assertEqual(status, 201)
+        self.assertEqual((review["provider"], review["model"], review["mode"]),
+                         ("antigravity", "gemini-4-neon", "plan"))
+        self.assertEqual((review["parent_session_id"], review["link_kind"], review["task_key"]),
+                         (source["session"]["id"], "peer", "INF-118"))
+        status, duplicate, _ = self.api("POST", route + "/review", params)
+        self.assertEqual((status, duplicate["session"]["id"]), (200, review["id"]))
+        result = self.status("/api/sessions/" + review["id"], "idle")
+        acp = self.fixture("acp-prompt.json")
+        self.assertEqual(acp["mode"], "plan")
+        self.assertEqual(self.fixture("acp-model.json")["model"], "gemini-4-neon-high")
+        self.assertEqual(json.loads(acp["prompt"].split("\n\n", 1)[1]), {"answer": assistant["text"]})
+        for text in ("Earlier context", "Review solution with an attachment", "private-notes.txt", "Проверяю"):
+            self.assertNotIn(text, acp["prompt"])
+        self.assertEqual(result["session"]["turn_count"], 1)
+        self.assertTrue(result["session"]["reply_for_user"])
+        self.assertIsNone(result["review_message_id"])
+        self.assertEqual(self.detail(route), source)
+
+    def test_codex_review_cannot_forward_a_failed_turn_with_partial_text(self):
+        route = self.create()
+        self.assertEqual(self.send(route, "Review solution failed")[0], 202)
+        detail = self.status(route, "error")
+        partial = detail["messages"][-1]
+        self.assertEqual(partial["role"], "assistant")
+        self.assertTrue(partial["text"])
+        self.assertIsNone(detail["review_message_id"])
+        self.assertNotIn("review_message_id", self.events(route)[-1]["payload"])
+        self.assertEqual(self.api("POST", route + "/review", {"message_id": partial["id"]})[0], 409)
+        self.assertIsNone(self.fixture("acp-prompt.json"))
+
+    def test_codex_review_failure_leaves_no_chat_and_concurrent_retries_start_once(self):
+        route = self.create()
+        self.assertEqual(self.send(route, "Review solution")[0], 202)
+        params = {"message_id": self.status(route, "idle")["review_message_id"]}
+        with patch.object(self.server.app.catalog, "command", return_value=None):
+            self.assertEqual(self.api("POST", route + "/review", params)[0], 503)
+        self.assertEqual(len(self.api("GET", "/api/sessions")[1]["sessions"]), 1)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            requests = [pool.submit(self.api, "POST", route + "/review", params) for _ in range(2)]
+            replies = [request.result(timeout=10) for request in requests]
+        self.assertCountEqual([status for status, _, _ in replies], [200, 201])
+        self.assertEqual(replies[0][1]["session"]["id"], replies[1][1]["session"]["id"])
+        self.assertEqual(self.status("/api/sessions/" + replies[0][1]["session"]["id"], "idle")["session"]["turn_count"], 1)
+
     def test_codex_message_paragraphs(self):
         route = self.create()
         self.assertEqual(self.send(route, "Test paragraphs")[0], 202)
@@ -1757,7 +2093,7 @@ class GatewayTests(unittest.TestCase):
             self.assertEqual(self.api("POST", route + "/permission", body)[0], 409)
             self.status(route, "idle" if option == "allow_once" else "error")
             self.assertEqual(self.fixture("acp-decision.json"),
-                             {"mode": mode, "optionId": native, "outcome": "selected"})
+                             {"mode": "auto" if mode == "default" else mode, "optionId": native, "outcome": "selected"})
         all_events = self.events(route)
         self.assertEqual(self.events(route, after=all_events[3]["event_id"], header=True), all_events[4:])
         self.assertEqual(self.events(route, after=all_events[3]["event_id"]), all_events[4:])
@@ -2416,6 +2752,57 @@ class GatewayTests(unittest.TestCase):
             result = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True, check=True)
             self.assertEqual(result.stdout.strip(), expected)
 
+    def test_gateway_data_dir_discovers_seven_quota_adapters_and_cache_offline(self):
+        pult = self.root / "pult"
+        data = pult / ".local/orch-gateway"
+        snapshot = pult / ".local/orchestra/global-usage.json"
+        snapshot.parent.mkdir(parents=True)
+        providers = ("codex", "kimi", "qwen", "factory", "claude", "google", "zai")
+        rows = [{"provider": provider, "status": "ok", "windows": []} for provider in providers]
+        updated = "2026-12-10T12:00:00+00:00"
+        snapshot.write_text(json.dumps({"envelope": {"snapshot": {"providers": rows, "attempted_at": updated}}}),
+                            encoding="utf-8")
+        (pult / "pult_participants.py").write_text(
+            "from gateway.standalone import Registry, cli_command, native_model_id\n", encoding="utf-8")
+        (pult / "pult_usage.py").write_text(
+            "from gateway.standalone import UsageCollector as Base, MANUAL_SECONDS\n"
+            "class UsageCollector(Base):\n"
+            f"    def __init__(self): super().__init__(dict.fromkeys({providers!r}, self.offline))\n"
+            "    def snapshot(self):\n"
+            "        result = super().snapshot()\n"
+            "        stamp = result.pop('updated_at')\n"
+            "        return dict(result, attempted_at=stamp if self.last_attempt is not None else None)\n"
+            "    def offline(self): raise AssertionError('quota adapter called')\n", encoding="utf-8")
+        # Optional Pult modules are process-local imports. Exercise the same cold start as the CLI.
+        probe = """
+import json, sys
+from pathlib import Path
+from unittest.mock import patch
+from gateway.server import Gateway
+root, data = map(Path, sys.argv[1:])
+with patch("socket.socket.connect", side_effect=AssertionError("network during startup")), patch("gateway.server.clean_droid_settings"):
+    gateway = Gateway(data, root / "locks", local=root / "standalone-local", home=root,
+                      command=lambda name: None, environ={"ORCH_AUTOSLEEP_SEC": "0"})
+    try:
+        collector = gateway.quotas.collector
+        snapshot = gateway.quotas.project(collector.snapshot())
+        print(json.dumps([sorted(collector.adapters), sorted(p["provider"] for p in snapshot["providers"]),
+                          snapshot["updated_at"]]))
+    finally:
+        gateway.stop()
+        gateway.close()
+"""
+        def probe_data(directory):
+            env = {k: v for k, v in os.environ.items() if k != "ORCH_PULT_DIR"}
+            result = subprocess.run([sys.executable, "-B", "-c", probe, str(self.root), str(directory)],
+                                    cwd=ROOT, env=env, capture_output=True, text=True, check=True)
+            return json.loads(result.stdout)
+
+        self.assertEqual(probe_data(data), [sorted(providers), sorted(providers), updated])
+        (pult / "pult_usage.py").unlink()
+        self.assertEqual(probe_data(data), [[], sorted(providers), updated])
+        self.assertEqual(probe_data(self.root / "independent/.local/orch-gateway"), [[], [], None])
+
     def test_standalone_manifests_and_saved_quota(self):
         from gateway.catalog import Quotas
         directory = self.root / "participants"
@@ -2445,8 +2832,10 @@ class GatewayTests(unittest.TestCase):
         models = {row["provider"]: row for row in self.api("GET", "/api/models")[1]["models"]}
         self.assertEqual([row["id"] for row in models["codex"]["permission_modes"]],
                          ["default", "manual", "workspace", "plan"])
+        self.assertEqual([row["id"] for row in models["antigravity"]["permission_modes"]],
+                         ["default", "bypass", "accept-edits", "manual", "deny", "plan"])
         self.assertEqual([row["id"] for row in models["kimi"]["permission_modes"]],
-                         ["default", "deny", "plan"])
+                         ["default", "auto", "deny", "plan"])
         route = self.create("claude", "accept-edits")
         self.assertEqual(self.detail(route)["session"]["mode"], "accept-edits")
         self.assertEqual(self.api("PATCH", route, {"mode": "workspace"})[0], 400)
@@ -3389,7 +3778,7 @@ class GatewayTests(unittest.TestCase):
         call = self.fixture("kimi-args.json")
         self.assertIn("session/new", call["calls"])
         self.assertEqual(Path(call["config"]).name, "config-kimi.json")
-        self.assertEqual([row["currentValue"] for row in call["options"]], ["plan", "kimi-code/k3.1-pro"])
+        self.assertEqual([row["currentValue"] for row in call["options"]], ["plan", "kimi-code/k3.1-pro", "max"])
         self.assertEqual(self.send(route, "Continue", "continue")[0], 202)
         self.status(route, "idle")
         self.assertIn("session/resume", self.fixture("kimi-args.json")["calls"])
@@ -3544,6 +3933,38 @@ class PeerTreeTests(unittest.TestCase):
 
 
 class LockTests(unittest.TestCase):
+    def test_legacy_writer_after_fts_migration_and_unread_reply(self):
+        from gateway.store import SCHEMA
+        path = self.root / "rollback.db"
+        with closing(sqlite3.connect(path)) as legacy, legacy:
+            # Simulate Pult before the pair of Stage A reply counters existed.
+            schema = re.sub(r"\b(?:last|read)_reply_event_id INTEGER NOT NULL DEFAULT 0, ", "", SCHEMA)
+            legacy.executescript(schema)
+            insert = ("INSERT INTO sessions(id,title,provider,model,effort,mode,cwd,task_key,status,created_at,"
+                      "updated_at,unread_reply_event_id) VALUES(?,?,'codex','','','default','/work','','idle','a','b',?)")
+            legacy.execute(insert, ("old", "Old header", 17))
+            legacy.executescript("CREATE VIRTUAL TABLE messages_fts USING fts5(text,session_id UNINDEXED); "
+                "CREATE TRIGGER fts_title_update AFTER UPDATE OF title ON sessions BEGIN SELECT orch_redact(NEW.title); END; "
+                "CREATE TRIGGER fts_message_insert AFTER INSERT ON messages BEGIN SELECT orch_redact(NEW.text); END;")
+        with closing(Store(path, Redactor([FILE_SECRET]))) as store:
+            self.assertEqual(store.session("old")["last_reply_event_id"], 17)
+            self.assertEqual(store.project_sessions()[0]["attention"], 1)
+            with closing(sqlite3.connect(path)) as legacy, legacy:
+                self.assertEqual(list(legacy.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND name GLOB 'fts_*'")), [])
+                legacy.execute(insert, ("rollback", "Prior release", 0))
+                legacy.execute("INSERT INTO messages(session_id,role,text,thinking,tools,attachments,created_at) "
+                               "VALUES ('rollback','user',?,'','[]','[]','c')", ("Findme " + FILE_SECRET,))
+                legacy.execute("UPDATE sessions SET title=? WHERE id='rollback'", ("Renamed " + FILE_SECRET,))
+            with store.transaction():
+                store.patch("old", {"read_reply_event_id": 17})
+        with closing(Store(path, Redactor([FILE_SECRET]))) as reopened:
+            self.assertEqual(reopened.session("old")["unread_reply_event_id"], 0)
+            for word in ("Findme", "Renamed"):
+                hit, = reopened.search(word, None, 3)[0]
+                self.assertEqual(hit["session_id"], "rollback")
+                self.assertIn("[REDACTED]", hit["snippet"])
+            self.assertFalse(any(FILE_SECRET in r[0] for r in reopened.db.execute("SELECT text FROM messages_fts")))
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="gateway-lock-test-")
         self.addCleanup(self.temp.cleanup)
@@ -3698,6 +4119,455 @@ class LockTests(unittest.TestCase):
         ])
         self.assertIn("sel1", prompt)
         self.assertIn("sel2", prompt)
+
+
+class DesignPrivacyTests(unittest.TestCase):
+    def test_overlay_shadow_regions_and_iframe(self):
+        from gateway.design_mode import overlay
+        # Execute the shipped overlay. As in a browser, a TreeWalker does not cross a shadow root.
+        script = r"""
+const assert = require('node:assert/strict');
+const src = require('node:fs').readFileSync(0, 'utf8');
+globalThis.window = globalThis.top = globalThis;
+globalThis.location = new URL('http://localhost/design');
+globalThis.innerWidth = globalThis.innerHeight = 500;
+globalThis.scrollX = globalThis.scrollY = 0;
+globalThis.devicePixelRatio = 1;
+globalThis.getComputedStyle = () => ({getPropertyValue: () => ''});
+globalThis.NodeFilter = {SHOW_ELEMENT: 1, SHOW_TEXT: 4};
+globalThis.Node = {ELEMENT_NODE: 1, TEXT_NODE: 3};
+globalThis.orchDesignClick = () => {};
+const listeners = {};
+globalThis.addEventListener = (name, callback) => { listeners[name] = callback };
+const rect = (x) => ({left:x, right:x+40, top:0, bottom:40, width:40, height:40});
+class Element {
+  constructor(tag, x, root) {
+    this.localName = tag; this.root = root; this.rect = rect(x); this.nodeType = 1;
+    this.style = {setProperty(){}}; this.classList = []; this.isConnected = true;
+  }
+  getRootNode() { return this.root }
+  matches(selector) { return selector.split(',').includes(this.localName) }
+  closest(selector) { return this.matches(selector) ? this : null }
+  getBoundingClientRect() { return this.rect }
+  getClientRects() { return [this.rect] }
+  getAttribute() { return null }
+  contains(node) { return node === this }
+}
+class ShadowRoot { constructor(host) { this.host = host; this.nodes = [] } }
+Object.assign(globalThis, {Element, ShadowRoot});
+globalThis.document = {
+  nodes: [], documentElement: {clientWidth:500, clientHeight:500},
+  createElement: (tag) => new Element(tag, 0, document),
+  querySelectorAll: () => [main],
+  createRange: () => ({selectNodeContents(n){this.node=n}, getClientRects(){return [this.node.rect]}}),
+  createTreeWalker(root) { let i=0; return {nextNode: () => root.nodes[i++] || null} }
+};
+const main = new Element('main', 0, document); main.id = 'main';
+const host = new Element('div', 150, document);
+document.nodes.push(main, host);
+host.shadowRoot = new ShadowRoot(host);
+const inner = new Element('div', 150, host.shadowRoot);
+host.shadowRoot.nodes.push(inner);
+inner.shadowRoot = new ShadowRoot(inner);
+eval(src);
+listeners.click({isTrusted:true, button:0, composedPath:()=>[main], preventDefault(){}, stopImmediatePropagation(){}});
+const read = () => globalThis.orchDesignRead(1);
+assert.equal(read().unsafe, false);
+const field = new Element('input', 0, inner.shadowRoot);
+inner.shadowRoot.nodes.push(field);
+assert.equal(read().unsafe, true);
+field.rect = rect(150);
+assert.equal(read().unsafe, false);
+inner.shadowRoot.nodes.push(new Element('iframe', 0, inner.shadowRoot));
+assert.equal(read().unsafe, true);
+inner.shadowRoot.nodes.pop();
+const text = {nodeType:3, data:'nested content', rect:rect(0), parentElement:inner};
+inner.shadowRoot.nodes.push(text);
+assert.match(read().pixels, /nested content/);
+const box = read().bbox;
+const closed = new ShadowRoot(host);
+assert.equal(orchDesignOpaqueOverlaps(closed, box), false);
+host.rect = rect(0);
+assert.equal(orchDesignOpaqueOverlaps(closed, box), true);
+host.rect = rect(150);
+closed.nodes.push(inner);
+assert.equal(orchDesignOpaqueOverlaps(closed, box), true);  // overflowing text in a nested open root
+assert.equal(orchDesignOpaqueOverlaps(null, box), true);
+"""
+        run = subprocess.run(["node", "-e", script], input=overlay(set()), capture_output=True,
+                             text=True, encoding="utf-8", timeout=10)
+        self.assertEqual(run.returncode, 0, run.stderr)
+
+    def test_closed_shadow_protocol_and_capture_recheck(self):
+        from gateway.design_mode import Browser
+        box = {"x": 0, "y": 0, "width": 32, "height": 32}
+        owner = Mock()
+        owner.element.return_value = ({"bbox": box}, False)
+        browser = Browser(owner, "unused")
+        browser.contexts = {3: "world"}
+        browser.evaluate = Mock(return_value={"selection": "unchanged"})
+        nested = {"shadowRootType": "closed", "backendNodeId": 17}
+        open_root = {"shadowRootType": "open", "children": [{"shadowRoots": [nested]}]}
+        for first, second, png in [(True, False, False), (False, True, False), (False, False, True),
+                                   (None, False, False)]:
+            with self.subTest(first=first, second=second):
+                replies = iter((first, second))
+                def call(method, **params):
+                    if method == "DOM.getDocument":
+                        self.assertEqual(params, {"depth": -1, "pierce": True})
+                        return {"root": {"children": [{"shadowRoots": [open_root]}]}}
+                    if method == "DOM.resolveNode":
+                        self.assertEqual(params, {"backendNodeId": 17, "executionContextId": 3})
+                        return {"object": {"objectId": "closed"}}
+                    if method == "Runtime.callFunctionOn":
+                        self.assertEqual(params["arguments"], [{"value": box}])
+                        return {"result": {"value": next(replies)}}
+                    if method == "Page.captureScreenshot":
+                        return {"data": base64.b64encode(DESIGN_PNG).decode()}
+                    self.assertEqual(method, "Runtime.releaseObject")
+                    return {}
+                browser.call = Mock(side_effect=call)
+                browser.capture("world", 1)
+                self.assertEqual(owner.publish.call_args.args[1], DESIGN_PNG if png else None)
+                self.assertEqual(any(c.args[0] == "Page.captureScreenshot" for c in browser.call.call_args_list),
+                                 first is False)
+
+    # Optional desktop smoke check: invoke this method explicitly on a host with a functioning browser.
+    def smoke_real_chromium_open_and_closed_shadow_and_iframe(self):
+        from gateway.design_mode import Browser, DesignMode, browser_binary
+        binary = browser_binary(os.environ)
+        if not binary:
+            self.skipTest("Chromium is not installed")
+
+        class Page(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                body = b'<body style="margin:0"><main style="width:280px;height:120px">Public</main></body>'
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Page) as httpd:
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            owner = DesignMode(Path(tmp), {}, Redactor(), lambda elem: None)
+            browser = Browser(owner, binary)
+            popen = subprocess.Popen
+            try:
+                with patch("gateway.design_mode.subprocess.Popen", side_effect=lambda args, **kw:
+                           popen([args[0], "--headless=new", "--disable-gpu", "--in-process-gpu", *args[1:]], **kw)):
+                    browser.connect()
+                browser.navigate(f"http://127.0.0.1:{httpd.server_port}/", None)
+
+                def evaluate(code):
+                    result = browser.call("Runtime.evaluate", expression=code, returnByValue=True)
+                    self.assertNotIn("exceptionDetails", result)
+                    return result["result"].get("value")
+
+                wait_for(lambda: evaluate("!!document.querySelector('main')") and browser.contexts)
+                cases = [
+                    ("host.textContent='public'", True),
+                    ("host.attachShadow({mode:'open'}).innerHTML='<b>readable</b>'", True),
+                    ("const inner=document.createElement('div'); host.attachShadow({mode:'open'}).append(inner);"
+                     "inner.attachShadow({mode:'open'}).innerHTML='<input value=private>'", False),
+                    ("host.attachShadow({mode:'closed'})", False),
+                    ("host.style.left='360px'; host.attachShadow({mode:'closed'})", True),
+                    ("host.attachShadow({mode:'open'}).innerHTML='<iframe sandbox srcdoc=private></iframe>'", False),
+                ]
+                for setup, expected_png in cases:
+                    with self.subTest(setup=setup):
+                        evaluate("(()=>{const main=document.querySelector('main');main.replaceChildren();"
+                                 "const host=document.createElement('div');main.append(host);"
+                                 "host.style='position:absolute;left:70px;top:20px;width:80px;height:36px';"
+                                 + setup + "})()")
+                        for kind in ("mousePressed", "mouseReleased"):
+                            browser.call("Input.dispatchMouseEvent", type=kind, x=5, y=5, button="left", clickCount=1)
+                        wait_for(lambda: (evaluate("1") and browser.pending_click))
+                        click, browser.pending_click = browser.pending_click, None
+                        owner.last_capture = None
+                        browser.capture(*click)
+                        self.assertIsNotNone(owner.last_capture)
+                        self.assertEqual(bool(owner.last_capture["artifact_id"]), expected_png)
+            finally:
+                try:
+                    browser.cleanup()
+                finally:
+                    owner.stop(close=True)
+                    httpd.shutdown()
+
+
+class KimiEmptyEndTurnTests(unittest.TestCase):
+    def _make_client(self, *, resumed, prompts_behavior):
+        from gateway.kimi_client import KimiClient
+        client = object.__new__(KimiClient)
+        client.cwd = "."
+        client.native_id = "session_kimi-1"
+        client.config = {"modes": {"currentModeId": "default", "availableModes": [{"id": "default"}]}}
+        client.settings = None
+        client.permissions = {}
+        client.tools = {}
+        client.plan = False
+        client.deny_permissions = False
+        client.resumed = resumed
+        client.turn_has_activity = False
+        client.EMPTY_RESUME_DELAYS = (0.01, 0.01)
+        client.select = lambda turn, categories, value: True
+        client.answer_permissions = lambda turn, cancelling=False: None
+        calls = []
+
+        def fake_rpc(method, turn, params, timeout=None):
+            calls.append(method)
+            if method == "session/prompt":
+                return prompts_behavior(client, turn, len(calls))
+            return {}
+
+        client.rpc = fake_rpc
+        return client, calls
+
+    def _make_turn(self):
+        from types import SimpleNamespace
+        deltas = []
+        return SimpleNamespace(
+            cancelled=threading.Event(),
+            record_usage=lambda *a, **kw: None,
+            emit_delta=lambda kind, text: deltas.append((kind, text)),
+            emit_tool=lambda *a, **kw: None,
+            deltas=deltas,
+        )
+
+    def test_kimi_resume_retries_empty_end_turn_and_succeeds(self):
+        def behavior(client, turn, n):
+            if n == 1:
+                return {"stopReason": "end_turn"}
+            client.update(turn, {"sessionId": client.native_id, "update": {
+                "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Продолжаю"}
+            }}, prompting=True)
+            return {"stopReason": "end_turn"}
+
+        client, calls = self._make_client(resumed=True, prompts_behavior=behavior)
+        turn = self._make_turn()
+        session = {"mode": "default", "model": "", "effort": "", "native_session_id": "kimi-1"}
+        client.run(session, turn, "продолжай")
+        self.assertEqual(calls, ["session/prompt", "session/prompt"])
+        self.assertEqual(turn.deltas, [("text_delta", "Продолжаю")])
+
+    def test_kimi_repeated_empty_end_turn_raises_clear_error(self):
+        from gateway.process import ClientError
+        client, calls = self._make_client(resumed=True, prompts_behavior=lambda c, t, n: {"stopReason": "end_turn"})
+        turn = self._make_turn()
+        session = {"mode": "default", "model": "", "effort": "", "native_session_id": "kimi-1"}
+        with self.assertRaises(ClientError) as ctx:
+            client.run(session, turn, "продолжай")
+        self.assertEqual(len(calls), 3)
+        self.assertIn("пустой ответ", str(ctx.exception))
+
+    def test_kimi_fresh_session_empty_end_turn_fails_without_retry(self):
+        from gateway.process import ClientError
+        client, calls = self._make_client(resumed=False, prompts_behavior=lambda c, t, n: {"stopReason": "end_turn"})
+        turn = self._make_turn()
+        session = {"mode": "default", "model": "", "effort": "", "native_session_id": ""}
+        with self.assertRaises(ClientError):
+            client.run(session, turn, "привет")
+        self.assertEqual(len(calls), 1)
+
+    def test_kimi_empty_end_turn_retry_respects_cancel(self):
+        from gateway.process import Cancelled
+        turn = self._make_turn()
+
+        def behavior(client, t, n):
+            t.cancelled.set()
+            return {"stopReason": "end_turn"}
+
+        client, calls = self._make_client(resumed=True, prompts_behavior=behavior)
+        session = {"mode": "default", "model": "", "effort": "", "native_session_id": "kimi-1"}
+        with self.assertRaises(Cancelled):
+            client.run(session, turn, "продолжай")
+        self.assertEqual(len(calls), 1)
+
+
+class AutoCompactSettingsTest(unittest.TestCase):
+    def test_settings_api_validation_and_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir, lock_dir, local = root / "data", root / "locks", root / "local"
+            data_dir.mkdir()
+            lock_dir.mkdir()
+            local.mkdir()
+            with patch("gateway.server.clean_droid_settings"):
+                server = GatewayServer(0, data_dir, lock_dir, local=local, home=root,
+                                       environ={"PATH": ""}, command=lambda *_: None)
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            thread.start()
+            try:
+                port = server.server_address[1]
+                token = server.app.token
+
+                def api(method, route, payload=None):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    headers = {"Authorization": "Bearer " + token}
+                    body = None
+                    if payload is not None:
+                        headers["Content-Type"] = "application/json"
+                        body = json.dumps(payload).encode("utf-8")
+                    with closing(conn):
+                        conn.request(method, route, body=body, headers=headers)
+                        resp = conn.getresponse()
+                        return resp.status, json.loads(resp.read().decode("utf-8"))
+
+                status, data = api("GET", "/api/settings")
+                self.assertEqual(status, 200)
+                self.assertEqual(data, {"auto_compact_tokens": 0})
+
+                status, data = api("PATCH", "/api/settings", {"auto_compact_tokens": 350000})
+                self.assertEqual(status, 200)
+                self.assertEqual(data, {"auto_compact_tokens": 350000})
+
+                status, data = api("GET", "/api/settings")
+                self.assertEqual(status, 200)
+                self.assertEqual(data, {"auto_compact_tokens": 350000})
+
+                with server.app.store.changed:
+                    snap = server.app.store.global_snapshot()
+                self.assertEqual(snap["payload"]["settings"], {"auto_compact_tokens": 350000})
+
+                for bad in (-1, True, 10000, 3_000_000, "350k"):
+                    status, _ = api("PATCH", "/api/settings", {"auto_compact_tokens": bad})
+                    self.assertEqual(status, 400, f"expected 400 for {bad!r}")
+
+                status, data = api("PATCH", "/api/settings", {"auto_compact_tokens": 0})
+                self.assertEqual(status, 200)
+                self.assertEqual(data, {"auto_compact_tokens": 0})
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=5)
+
+    def test_codex_command_line_includes_auto_compact_limit(self):
+        from gateway import codex_client
+        self.assertEqual(codex_client.command_line(["codex"], 0), ["codex", "app-server", "--stdio"])
+        self.assertEqual(
+            codex_client.command_line(["codex"], 300000),
+            ["codex", "app-server", "--stdio", "-c", "model_auto_compact_token_limit=300000"],
+        )
+
+    def test_maybe_auto_compact_runs_compact_and_updates_tokens(self):
+        from types import SimpleNamespace
+        from gateway.manager import Manager, Turn
+        from gateway.process import ClientError
+        from gateway.redact import Redactor
+        from gateway.store import Store
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = Store(root / "state.db", Redactor([]))
+            try:
+                mgr = Manager(store, SimpleNamespace(), SimpleNamespace(), autosleep_sec=0)
+                with store.transaction():
+                    session = store.create("s_" + "a" * 32, {
+                        "title": "Test", "provider": "antigravity", "model": "gemini-4-neon",
+                        "effort": "high", "mode": "default", "cwd": str(root), "task_key": "",
+                    })
+                    store.native(session["id"], "native-agy-1")
+                    store.set_context_tokens(session["id"], 420000)
+                    session = store.session(session["id"])
+
+                prompts = []
+
+                class FakeAcp:
+                    skip_permissions = False
+                    child = SimpleNamespace(running=True)
+
+                    def run(self, sess, turn_obj, prompt):
+                        prompts.append(prompt)
+                        turn_obj.emit_delta("text_delta", "internal compact summary")
+                        turn_obj.record_usage({"inputTokens": 95000})
+
+                turn = Turn(mgr, session, "t_1")
+                # Skips when threshold is 0 or below context
+                mgr._maybe_auto_compact(["agy"], {}, session, turn, "hello", 0, acp_client=FakeAcp())
+                mgr._maybe_auto_compact(["agy"], {}, session, turn, "hello", 500000, acp_client=FakeAcp())
+                mgr._maybe_auto_compact(["agy"], {}, session, turn, "/compact", 350000, acp_client=FakeAcp())
+                self.assertEqual(prompts, [])
+
+                # Runs /compact when context >= threshold
+                mgr._maybe_auto_compact(["agy"], {}, session, turn, "hello", 350000, acp_client=FakeAcp())
+                self.assertEqual(prompts, ["/compact"])
+                self.assertEqual(turn.chunks["text_delta"], [])
+                updated = store.session(session["id"])
+                self.assertEqual(updated["context_tokens"], 95000)
+
+                # Soft-fails on ClientError without raising
+                class FailingAcp:
+                    skip_permissions = False
+                    child = SimpleNamespace(running=True)
+
+                    def run(self, sess, turn_obj, prompt):
+                        raise ClientError("compact failed")
+
+                res = mgr._maybe_auto_compact(["agy"], {}, session, turn, "hello", 350000, acp_client=FailingAcp())
+                self.assertIsNone(res)
+            finally:
+                store.close()
+
+    def test_codex_sol_and_astra_auto_pick_latest_version(self):
+        from gateway.catalog import Catalog
+        from gateway.locks import ProviderLocks
+        from gateway.manager import Manager
+        from gateway.redact import Redactor
+        from gateway.router import choose_route
+        from gateway.store import Store
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = root / ".codex" / "models_cache.json"
+            cache.parent.mkdir(parents=True)
+            cache.write_text(json.dumps({"models": [
+                {"slug": "gpt-6.1-sol", "visibility": "list", "priority": 5,
+                 "supported_reasoning_levels": [{"effort": "high"}, {"effort": "max"}]},
+                {"slug": "gpt-6.2-sol", "visibility": "list", "priority": 2,
+                 "supported_reasoning_levels": [{"effort": "high"}, {"effort": "max"}]},
+                {"slug": "gpt-6.3-sol", "visibility": "list", "priority": 1,
+                 "supported_reasoning_levels": [{"effort": "high"}, {"effort": "max"}]},
+                {"slug": "gpt-6-astra", "visibility": "list", "priority": 6,
+                 "supported_reasoning_levels": [{"effort": "high"}, {"effort": "max"}]},
+                {"slug": "gpt-7-astra", "visibility": "list", "priority": 2,
+                 "supported_reasoning_levels": [{"effort": "high"}, {"effort": "max"}]},
+                {"slug": "gpt-8-sol", "visibility": "hide", "priority": 1,
+                 "supported_reasoning_levels": [{"effort": "max"}]},
+            ]}), encoding="utf-8")
+            locks = ProviderLocks(root / "locks")
+            cat = Catalog(root / "local", locks, home=root)
+            self.assertEqual(cat.defaults("codex")["model"], "gpt-6.3-sol")
+            store = Store(root / "state.db", Redactor())
+            try:
+                mgr = Manager(store, cat, locks)
+                work = root / "work"
+                work.mkdir()
+                self.assertEqual(mgr.session_fields({"provider": "codex", "cwd": str(work)})["model"], "gpt-6.3-sol")
+                self.assertEqual(mgr.session_fields({"provider": "codex", "cwd": str(work), "model": "gpt-6-sol"})["model"], "gpt-6.3-sol")
+                self.assertEqual(mgr.session_fields({"provider": "codex", "cwd": str(work), "model": "gpt-6.1-sol"})["model"], "gpt-6.3-sol")
+                self.assertEqual(mgr.session_fields({"provider": "codex", "cwd": str(work), "model": "astra"})["model"], "gpt-7-astra")
+                self.assertEqual(mgr.session_fields({"provider": "codex", "cwd": str(work), "model": "gpt-6-astra"})["model"], "gpt-7-astra")
+            finally:
+                store.close()
+            route = choose_route(
+                [{
+                    "provider": "codex", "supported": True, "available": True, "busy": False,
+                    "default_model": "gpt-6.1-sol", "default_effort": "high",
+                    "permission_modes": [{"id": "default"}],
+                    "models": [
+                        {"id": "gpt-6.1-sol", "efforts": ["high", "max"]},
+                        {"id": "gpt-6.2-sol", "efforts": ["high", "max"]},
+                        {"id": "gpt-7-sol", "efforts": ["high", "max"]},
+                    ],
+                }],
+                {"providers": [{"provider": "codex", "status": "ok", "stale": False,
+                                "windows": [{"id": "codex:primary", "remaining_pct": 80}]}]},
+                text="Поправь скрипт обработки в fresh",
+            )
+            self.assertEqual(route["model"], "gpt-7-sol")
 
 
 if __name__ == "__main__":

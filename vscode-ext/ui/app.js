@@ -42,10 +42,17 @@
     selModel: document.getElementById("sel-model"),
     selEffort: document.getElementById("sel-effort"),
     selMode: document.getElementById("sel-mode"),
+    selAutoCompact: document.getElementById("sel-auto-compact"),
+    compactCustom: document.getElementById("compact-custom"),
+    inputAutoCompact: document.getElementById("input-auto-compact"),
+    btnAutoCompactSave: document.getElementById("btn-auto-compact-save"),
+    btnAutoCompactCancel: document.getElementById("btn-auto-compact-cancel"),
     btnHandoff: document.getElementById("btn-handoff"),
     handoffBar: document.getElementById("handoff-bar"),
     selHandoffProvider: document.getElementById("sel-handoff-provider"),
     selHandoffModel: document.getElementById("sel-handoff-model"),
+    selHandoffEffort: document.getElementById("sel-handoff-effort"),
+    selHandoffMode: document.getElementById("sel-handoff-mode"),
     btnHandoffGo: document.getElementById("btn-handoff-go"),
     btnHandoffCancel: document.getElementById("btn-handoff-cancel"),
     btnNewChat: document.getElementById("btn-new-chat"),
@@ -139,6 +146,10 @@
     peerRunSources: { sessions: [], history: [] },
     sessionLinks: new Map(),
     treeExpandedOverrides: new Map(),
+    handoffExpandedOverrides: new Map(),
+    chatLayout: null,
+    collapsedChatGroups: new Set(),
+    autoCompactTokens: 0,
     groupExpanded: new Map(),
     groupSelectionIds: new Set(),
     renderedSelection: "",
@@ -147,6 +158,8 @@
     retrying: false,
     retryButton: null,
     sessionError: "",
+    reviewMessageId: null,
+    reviewPending: false,
     refusalFallback: null,
     historySupported: true,
     historyIndexing: false,
@@ -173,9 +186,14 @@
   const webMode = bridge.kind === "web";
   const remoteInVsCode = () => bridge.kind === "vscode" && state.host?.local === false;
   const designEnabled = () => bridge.kind === "vscode" && !remoteInVsCode();
-  const design = { running: false, busy: false, capture: null, next: null, seen: "" };
+  const design = { available: false, running: false, busy: false, capture: null, next: null, seen: "" };
   const webDrafts = new Map();
   const splitToggle = byId("btn-split-view");
+  const tabsModeButton = byId("btn-tabs-mode");
+  const navigatorNotice = byId("navigator-notice");
+  const btnSidebarFilters = byId("btn-sidebar-filters");
+  const sidebarExtraFilters = byId("sidebar-extra-filters");
+  const tabs = { view: "board", enabled: false, selected: {}, reported: "" };
   const secondaryPane = byId("secondary-pane");
   const splitResizer = byId("split-resizer");
   const worktreeChoice = byId("new-worktree");
@@ -194,6 +212,8 @@
     deletedBar: byId("secondary-deleted-bar"),
     permissionsTray: byId("secondary-permissions-tray"), queueTray: byId("secondary-queue-tray"),
     inputText: byId("secondary-input"), btnSend: byId("btn-secondary-send"), attachments: byId("secondary-attachments"),
+    settingsBar: byId("secondary-settings"), selModel: byId("sel-secondary-model"),
+    selEffort: byId("sel-secondary-effort"), selMode: byId("sel-secondary-mode"),
   } };
   // Both panes use the same conversation operations. Keep the secondary fields on
   // the UI state and give those operations the same field names for either pane.
@@ -204,7 +224,8 @@
     openToken: "secondaryOpenToken", unsubscribeStream: "secondaryUnsubscribeStream",
   };
   for (const key of ["openingId", "streamFrame", "queuedMessages", "turnError", "sessionError",
-    "pendingDraftKey", "contextStats", "retryButton", "retrying", "attachments", "refusalFallback"]) {
+    "pendingDraftKey", "contextStats", "retryButton", "retrying", "attachments", "refusalFallback",
+    "reviewMessageId", "reviewPending"]) {
     secondaryFields[key] = "secondary" + key[0].toUpperCase() + key.slice(1);
   }
   for (const [key, field] of Object.entries(secondaryFields)) {
@@ -240,16 +261,45 @@
     return d.toLocaleString([], { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
   }
 
-  function showBanner(text, isError, chat = state) {
-    if (!text) {
-      chat.view.banner.hidden = true;
-      chat.view.banner.textContent = "";
+  const bannerTimers = new WeakMap();
+
+  function showBanner(text, isError, chat = state, hideAfterMs = 0) {
+    const inNavigator = navigatorOnly() && chat === state && navigatorNotice;
+    const banner = inNavigator ? navigatorNotice : chat.view.banner;
+    if (bannerTimers.has(banner)) {
+      clearTimeout(bannerTimers.get(banner));
+      bannerTimers.delete(banner);
+    }
+    if (text && hideAfterMs) {
+      bannerTimers.set(banner, setTimeout(() => {
+        bannerTimers.delete(banner);
+        banner.hidden = true;
+        banner.textContent = "";
+      }, hideAfterMs));
+    }
+    if (inNavigator) {
+      banner.textContent = text || "";
+      banner.hidden = !text;
+      banner.classList.toggle("error", Boolean(text && isError));
       return;
     }
-    chat.view.banner.hidden = false;
-    chat.view.banner.className = isError ? "banner error" : "banner";
-    chat.view.banner.textContent = text;
-    if (isError && canRetry(chat)) chat.view.banner.appendChild(retryButton(chat));
+    if (!text) {
+      banner.hidden = true;
+      banner.textContent = "";
+      return;
+    }
+    banner.hidden = false;
+    banner.className = isError ? "banner error" : "banner";
+    banner.textContent = text;
+    if (isError && canRetry(chat)) banner.appendChild(retryButton(chat));
+    if (canReviewCodex(chat)) {
+      const label = "Проверить решение в Antigravity Gemini";
+      const button = rowButton("btn small review-codex", label, "Отправить последний ответ Codex в отдельный чат Gemini",
+        () => reviewCodex(chat, button));
+      button.disabled = chat.reviewPending;
+      if (chat.reviewPending) button.textContent = "Запускается проверка…";
+      banner.appendChild(button);
+    }
     updateDismissButton(chat);
   }
 
@@ -297,7 +347,35 @@
     const failed = chat.activeSession?.status === "error";
     if (failed && chat.refusalFallback) return showRefusalFallback(chat.refusalFallback, chat);
     const error = failed && chat.sessionError;
-    showBanner(error || "", Boolean(error), chat);
+    showBanner(error || (canReviewCodex(chat) ? "Ход Codex завершён." : ""), Boolean(error), chat);
+  }
+
+  function canReviewCodex(chat) {
+    const session = chat.activeSession;
+    return chat.reviewMessageId && session?.provider === "codex" && session.status === "idle" && !session.deleted_at;
+  }
+
+  async function reviewCodex(chat, button) {
+    if (!canReviewCodex(chat) || chat.reviewPending) return;
+    const token = chat.openToken;
+    chat.reviewPending = button.disabled = true;
+    button.textContent = "Запускается проверка…";
+    try {
+      const { session } = await bridge.request("POST", sessionPath(chat.activeSession.id) + "/review",
+        { message_id: chat.reviewMessageId });
+      if (token !== chat.openToken) return;
+      chat.reviewPending = false;
+      if (tabs.enabled || tabs.view === "session") {
+        showSessionBanner(chat);
+        return openInTab(session, session.id);
+      }
+      await openSession(session.id, chat);
+    } catch (err) {
+      if (token === chat.openToken) {
+        chat.reviewPending = false;
+        showBanner(`Не удалось запустить проверку: ${err.message}`, true, chat);
+      }
+    }
   }
 
   function showRefusalFallback(payload, chat) {
@@ -351,7 +429,7 @@
     const busy = isSessionBusy();
     const deleted = Boolean(state.activeSession?.deleted_at);
     const copyRemoved = worktreeRemoved(state.activeSession);
-    renderDraftWorktree();
+    updateWorktreeControls();
     renderWorktreeHeader(state);
     renderDeletedBar(state);
     updateDismissButton(state);
@@ -411,6 +489,70 @@
     updateMeta();
     updateQuotaVisibility();
     if (state.secondaryOpen) refreshChatControls(secondary);
+    updateSessionTab();
+  }
+
+  function navigatorOnly() {
+    return tabs.view === "sidebar" && tabs.enabled;
+  }
+
+  function setTabsMode(enabled) {
+    tabs.enabled = Boolean(enabled);
+    if (tabsModeButton) tabsModeButton.setAttribute("aria-pressed", String(tabs.enabled));
+    shell.classList.toggle("tab-navigator", navigatorOnly());
+    if (navigatorNotice) navigatorNotice.hidden = true;
+    updateHeaderChrome();
+    if (tabs.view === "sidebar") renderSessionList();
+  }
+
+  function tabSelection() {
+    if (navigatorOnly()) return (tabs.selected.hostId || "") === (remoteInVsCode() ? state.host.host_id : "") ? tabs.selected : {};
+    return { sessionId: state.openingId || state.activeSession?.id,
+      historyKey: state.previewHistory && R.nativeKey(state.previewHistory.provider, state.previewHistory.native_id) };
+  }
+
+  function tabStatus(status) {
+    return status && R.chatStatus(status).tone === "stopped" ? "stopped" : status;
+  }
+
+  function openInTab(item, sessionId) {
+    const historyKey = item && R.nativeKey(item.provider, item.native_id || item.native_session_id);
+    const status = item?.status || item?.live_status || (item && !sessionId ? "idle" : "");
+    return bridge.openInNewTab(sessionId || "", historyKey || "", item?.title || "", tabStatus(status))
+      .catch((err) => showBanner(`Не удалось открыть вкладку: ${err.message}`, true));
+  }
+
+  function opensSeparateTab(sessionId, historyKey) {
+    if (navigatorOnly()) return true;
+    const currentId = selectedId(state);
+    if (tabs.view !== "session") return tabs.enabled && (!currentId || currentId !== sessionId);
+    if (currentId) return currentId !== sessionId;
+    const preview = state.previewHistory;
+    if (preview) return !(sessionId && preview.gateway_session_id === sessionId) &&
+      R.nativeKey(preview.provider, preview.native_id) !== historyKey;
+    return Boolean(bridge.getState().sessionTab?.hasDraft);
+  }
+
+  function updateSessionTab() {
+    if (tabs.view !== "session" || typeof bridge.reportTabSession !== "function") return;
+    const session = state.activeSession;
+    const item = session || state.previewHistory;
+    const previous = bridge.getState().sessionTab;
+    if (!previous || (!item && (state.openingId || previous.sessionId || previous.historyKey))) return;
+    const status = session?.status || (state.previewHistory
+      ? state.previewHistory.status || state.previewHistory.live_status || "idle" : "");
+    const target = { sessionId: session?.id || "", status: tabStatus(status),
+      historyKey: item ? R.nativeKey(item.provider, item.native_id || item.native_session_id) : "",
+      title: item?.title || "", hostId: state.host ? (state.host.local ? "" : state.host.host_id) : previous.hostId || "" };
+    if (!item && (el.inputText.value || state.attachments.length)) target.hasDraft = true;
+    const serialized = JSON.stringify(target);
+    if (serialized === tabs.reported) return;
+    tabs.reported = serialized;
+    bridge.reportTabSession(target, session?.last_event_id, state.streamEpoch || undefined);
+  }
+
+  function newChat() {
+    return tabs.enabled || tabs.view === "session" ? openInTab() : createNewSessionDraft();
   }
 
   function targetModelLabel() {
@@ -432,7 +574,8 @@
     el.metaContext.hidden = !indicator.text;
     el.metaContext.className = "pill context-badge " + indicator.tone;
     el.metaContext.textContent = indicator.text;
-    el.metaContext.title = stats ? `Символов: ${stats.chars} · сообщений: ${stats.messages} · ходов: ${stats.turns}` : "";
+    const compactNote = state.autoCompactTokens > 0 ? ` · автосжатие: ${Math.round(state.autoCompactTokens / 1000)}k` : "";
+    el.metaContext.title = stats ? `Символов: ${stats.chars} · сообщений: ${stats.messages} · ходов: ${stats.turns}${compactNote}` : "";
     el.contextHint.hidden = !s || Boolean(s.deleted_at) || !indicator.hint;
     el.contextHint.disabled = isSessionBusy();
     el.contextHint.textContent = indicator.hint;
@@ -502,30 +645,93 @@
     renderModelAndEffortOptions();
     renderPermissionModes(state.activeSession?.mode || (targetProv === prevProv ? el.selMode.value : modeForOtherChat()));
     renderHandoffModelOptions();
+    if (secondary.activeSession) renderSecondarySettings();
   }
 
-  function renderPermissionModes(mode) {
-    const entry = state.models.find((item) => item.provider === el.selProvider.value);
+  function updateSelectTitle(selectEl, fallback) {
+    const selected = Array.from(selectEl.children).find((option) => option.value === selectEl.value);
+    selectEl.title = selected?.title || fallback;
+  }
+
+  function defaultPermissionMode(provider) {
+    const entry = state.models.find((item) => item.provider === provider);
     const modes = entry?.permission_modes?.length ? entry.permission_modes : LEGACY_PERMISSION_MODES;
-    el.selMode.replaceChildren();
+    if (modes.some((item) => item.id === entry?.default_mode)) return entry.default_mode;
+    return modes.some((item) => item.id === "default") ? "default" : (modes[0]?.id || "");
+  }
+
+  function fillPermissionModes(selectEl, provider, mode, fallbackTitle = "Режим разрешений") {
+    if (!selectEl) return;
+    const entry = state.models.find((item) => item.provider === provider);
+    const modes = entry?.permission_modes?.length ? entry.permission_modes : LEGACY_PERMISSION_MODES;
+    selectEl.replaceChildren();
     for (const item of modes) {
       const option = document.createElement("option");
       option.value = item.id;
       option.textContent = item.label;
       option.title = item.description || "";
-      el.selMode.appendChild(option);
+      selectEl.appendChild(option);
     }
-    el.selMode.value = modes.some((item) => item.id === mode) ? mode : "default";
-    updatePermissionModeTitle();
+    selectEl.value = mode && modes.some((item) => item.id === mode) ? mode : defaultPermissionMode(provider);
+    updateSelectTitle(selectEl, fallbackTitle);
+  }
+
+  function renderPermissionModes(mode) {
+    fillPermissionModes(el.selMode, el.selProvider.value, mode, "Режим разрешений");
   }
 
   function updatePermissionModeTitle() {
-    const selected = Array.from(el.selMode.children).find((option) => option.value === el.selMode.value);
-    el.selMode.title = selected?.title || "Режим разрешений";
+    updateSelectTitle(el.selMode, "Режим разрешений");
   }
 
-  function modeForOtherChat() {
-    return el.selMode.value === "plan" ? "plan" : "default";
+  function modeForOtherChat(provider = el.selProvider.value) {
+    return el.selMode.value === "plan" ? "plan" : defaultPermissionMode(provider);
+  }
+
+  function fillModelList(selectEl, provider, savedModel) {
+    const entry = state.models.find((m) => m.provider === provider);
+    const list = (entry && Array.isArray(entry.models) && entry.models.length)
+      ? entry.models
+      : (entry && entry.default_model ? [{ id: entry.default_model, efforts: [entry.default_effort || "high"] }] : []);
+    selectEl.innerHTML = "";
+    for (const m of list) {
+      const opt = document.createElement("option");
+      opt.value = m.id;
+      opt.textContent = m.label || m.id;
+      selectEl.appendChild(opt);
+    }
+    if (savedModel && !list.some((m) => m.id === savedModel)) {
+      const opt = document.createElement("option");
+      opt.value = savedModel;
+      opt.textContent = savedModel;
+      selectEl.appendChild(opt);
+    }
+    const desiredModel = savedModel || (entry && entry.default_model);
+    if (desiredModel && (savedModel || list.some((m) => m.id === desiredModel))) {
+      selectEl.value = desiredModel;
+    }
+    return { entry, list };
+  }
+
+  function fillEffortList(selectEl, prov, modelId, preferred, saved) {
+    const entry = state.models.find((m) => m.provider === prov);
+    const models = entry && Array.isArray(entry.models) ? entry.models : [];
+    const savedModel = saved && saved.model === modelId;
+    const modelObj = models.find((m) => m.id === modelId)
+      || (savedModel && prov === "claude" && models.find((m) => m.id === entry?.default_model));
+    const efforts = [...(modelObj?.efforts || [])];
+    if (savedModel && saved.effort && !efforts.includes(saved.effort)) efforts.push(saved.effort);
+    if (!efforts.length || (savedModel && !saved.effort)) efforts.unshift("");
+
+    selectEl.innerHTML = "";
+    for (const ef of efforts) {
+      const opt = document.createElement("option");
+      opt.value = ef;
+      opt.textContent = ef || (modelObj?.label ? "—" : "по умолч. CLI");
+      selectEl.appendChild(opt);
+    }
+    selectEl.value = [preferred, entry && entry.default_effort, "high"].find((level) => efforts.includes(level))
+      || efforts[0];
   }
 
   function renderModelAndEffortOptions() {
@@ -543,29 +749,8 @@
       el.selEffort.appendChild(eOpt);
       return;
     }
-    const entry = state.models.find((m) => m.provider === prov);
     const saved = selectedSettings(prov);
-    const list = (entry && Array.isArray(entry.models) && entry.models.length)
-      ? entry.models
-      : (entry && entry.default_model ? [{ id: entry.default_model, efforts: [entry.default_effort || "high"] }] : []);
-
-    el.selModel.innerHTML = "";
-    for (const m of list) {
-      const opt = document.createElement("option");
-      opt.value = m.id;
-      opt.textContent = m.label || m.id;
-      el.selModel.appendChild(opt);
-    }
-    if (saved && saved.model && !list.some((m) => m.id === saved.model)) {
-      const opt = document.createElement("option");
-      opt.value = saved.model;
-      opt.textContent = saved.model;
-      el.selModel.appendChild(opt);
-    }
-    const desiredModel = (saved && saved.model) || (entry && entry.default_model);
-    if (desiredModel && ((saved && saved.model) || list.some((m) => m.id === desiredModel))) {
-      el.selModel.value = desiredModel;
-    }
+    fillModelList(el.selModel, prov, saved?.model || "");
     renderEffortOptions(saved?.model ? saved.effort ?? "" : undefined);
   }
 
@@ -580,46 +765,60 @@
     return candidates.find((provider) => state.models.some((m) => m.provider === provider && m.available));
   }
 
-  function renderHandoffModelOptions() {
+  function renderHandoffModelOptions(preferredMode) {
     const prov = el.selHandoffProvider.value;
-    const entry = state.models.find((m) => m.provider === prov);
-    const list = (entry && Array.isArray(entry.models) && entry.models.length)
-      ? entry.models
-      : (entry && entry.default_model ? [{ id: entry.default_model }] : []);
-    el.selHandoffModel.innerHTML = "";
-    for (const m of list) {
-      const opt = document.createElement("option");
-      opt.value = m.id;
-      opt.textContent = m.label || m.id;
-      el.selHandoffModel.appendChild(opt);
-    }
-    if (entry && entry.default_model && list.some((m) => m.id === entry.default_model)) {
-      el.selHandoffModel.value = entry.default_model;
-    }
+    fillModelList(el.selHandoffModel, prov, "");
+    renderHandoffEffortOptions();
+    renderHandoffModeOptions(preferredMode);
+  }
+
+  function renderHandoffEffortOptions(preferred) {
+    if (!el.selHandoffEffort) return;
+    const prov = el.selHandoffProvider.value;
+    const modelId = el.selHandoffModel.value;
+    fillEffortList(el.selHandoffEffort, prov, modelId, preferred, null);
+    el.selHandoffEffort.disabled = el.selHandoffEffort.children.length === 1 && !el.selHandoffEffort.value;
+  }
+
+  function renderHandoffModeOptions(preferred) {
+    if (!el.selHandoffMode) return;
+    fillPermissionModes(el.selHandoffMode, el.selHandoffProvider.value, preferred ?? modeForOtherChat(el.selHandoffProvider.value), "Режим разрешений целевого чата");
+    el.selHandoffMode.disabled = !el.selHandoffMode.children.length;
   }
 
   function renderEffortOptions(preferred) {
     const prov = el.selProvider.value;
-    const modelId = el.selModel.value;
-    const entry = state.models.find((m) => m.provider === prov);
-    const models = entry && Array.isArray(entry.models) ? entry.models : [];
-    const saved = selectedSettings(prov);
-    const savedModel = saved && saved.model === modelId;
-    const modelObj = models.find((m) => m.id === modelId)
-      || (savedModel && prov === "claude" && models.find((m) => m.id === entry?.default_model));
-    const efforts = [...(modelObj?.efforts || [])];
-    if (savedModel && saved.effort && !efforts.includes(saved.effort)) efforts.push(saved.effort);
-    if (!efforts.length || (savedModel && !saved.effort)) efforts.unshift("");
+    fillEffortList(el.selEffort, prov, el.selModel.value, preferred, selectedSettings(prov));
+  }
 
-    el.selEffort.innerHTML = "";
-    for (const ef of efforts) {
-      const opt = document.createElement("option");
-      opt.value = ef;
-      opt.textContent = ef || (modelObj?.label ? "—" : "по умолч. CLI");
-      el.selEffort.appendChild(opt);
-    }
-    el.selEffort.value = [preferred, entry && entry.default_effort, "high"].find((level) => efforts.includes(level))
-      || efforts[0];
+  function renderSecondarySettings() {
+    if (!secondary.view.settingsBar) return;
+    const session = secondary.activeSession;
+    secondary.view.settingsBar.hidden = !session;
+    if (!session) return;
+    fillModelList(secondary.view.selModel, session.provider, session.model || "");
+    fillEffortList(secondary.view.selEffort, session.provider, secondary.view.selModel.value, session.model ? session.effort ?? "" : undefined, session);
+    fillPermissionModes(secondary.view.selMode, session.provider, session.mode || defaultPermissionMode(session.provider), "Режим разрешений второго чата");
+    updateSecondarySettingsState();
+  }
+
+  function updateSecondarySettingsState() {
+    if (!secondary.view.settingsBar) return;
+    const session = secondary.activeSession;
+    secondary.view.settingsBar.hidden = !session;
+    if (!session) return;
+    const busy = isSessionBusy(secondary);
+    const deleted = Boolean(session.deleted_at);
+    const saving = state.savingSettings.has(hostKey(session.id));
+    const disabled = deleted || busy || saving;
+    secondary.view.selModel.disabled = disabled;
+    secondary.view.selEffort.disabled = disabled || (secondary.view.selEffort.children.length === 1 && !secondary.view.selEffort.value);
+    secondary.view.selMode.disabled = disabled || !secondary.view.selMode.children.length;
+    const busyHint = "Остановите или дождитесь завершения хода, чтобы изменить параметр";
+    secondary.view.selModel.title = busy ? busyHint : "Модель второго чата";
+    secondary.view.selEffort.title = busy ? busyHint : "Усилие второго чата";
+    if (busy) secondary.view.selMode.title = busyHint;
+    else updateSelectTitle(secondary.view.selMode, "Режим разрешений второго чата");
   }
 
   function renderQuotas() {
@@ -750,6 +949,177 @@
     if (confirming) bar.appendChild(confirmation(session));
   }
 
+  function applyGatewaySettings(settings) {
+    if (!settings || typeof settings !== "object") return;
+    const raw = Number(settings.auto_compact_tokens);
+    state.autoCompactTokens = Number.isInteger(raw) && raw >= 0 ? raw : 0;
+    renderAutoCompactSetting();
+    updateMeta();
+  }
+
+  const AUTO_COMPACT_PRESETS = [0, 120000, 200000, 300000, 350000, 500000];
+
+  function renderAutoCompactSetting() {
+    if (!el.selAutoCompact) return;
+    const current = state.autoCompactTokens || 0;
+    const values = AUTO_COMPACT_PRESETS.includes(current)
+      ? AUTO_COMPACT_PRESETS
+      : [...AUTO_COMPACT_PRESETS, current].sort((a, b) => a - b);
+    el.selAutoCompact.innerHTML = "";
+    for (const tokens of values) {
+      const opt = document.createElement("option");
+      opt.value = String(tokens);
+      opt.textContent = tokens === 0 ? "Выкл" : `${Math.round(tokens / 1000)}k`;
+      el.selAutoCompact.appendChild(opt);
+    }
+    const customOpt = document.createElement("option");
+    customOpt.value = "custom";
+    customOpt.textContent = "Своё…";
+    el.selAutoCompact.appendChild(customOpt);
+    el.selAutoCompact.value = String(current);
+    if (el.compactCustom) el.compactCustom.hidden = true;
+  }
+
+  async function loadSettings() {
+    try {
+      applyGatewaySettings(await bridge.request("GET", "/api/settings"));
+    } catch (error) {
+      if (error.status !== 404) throw error;
+    }
+  }
+
+  async function saveAutoCompactTokens(tokens) {
+    try {
+      applyGatewaySettings(await bridge.request("PATCH", "/api/settings", { auto_compact_tokens: tokens }));
+    } catch (error) {
+      showBanner(error.message || "Не удалось сохранить порог автосжатия.", true);
+      renderAutoCompactSetting();
+    }
+  }
+
+  function acceptChatLayout(layout) {
+    if (Number.isInteger(layout?.revision) && layout.revision > (state.chatLayout?.revision ?? -1)) {
+      state.chatLayout = layout;
+      return true;
+    }
+    return false;
+  }
+
+  async function loadChatLayout() {
+    try {
+      if (acceptChatLayout(await bridge.request("GET", "/api/chat-layout"))) renderSessionList();
+    } catch (error) {
+      if (error.status !== 404) throw error;
+    }
+  }
+
+  async function changeChatLayout(method, path, data, errorLabel) {
+    try {
+      if (acceptChatLayout(await bridge.request(method, path, data))) renderSessionList();
+      return true;
+    } catch (error) {
+      if (errorLabel && typeof errorLabel === "object") errorLabel.textContent = error.message;
+      else showBanner(error.message || errorLabel || "Не удалось обновить список чатов.", true);
+      return false;
+    }
+  }
+
+  function addSessionMenuAction(label, run, dangerous = false) {
+    const button = rowButton(dangerous ? "danger" : "", label, label, () => {
+      closeSessionMenu(true);
+      return run();
+    });
+    button.setAttribute("role", "menuitem");
+    el.sessionMenu.appendChild(button);
+  }
+
+  function openChatGroupPicker(node, trigger) {
+    const menu = el.sessionMenu;
+    menu.replaceChildren();
+    const place = (groupId) => changeChatLayout("PATCH", "/api/chat-layout", { chat_key: node.key, group_id: groupId });
+    if (node.groupId) addSessionMenuAction("Убрать из группы", () => place(""));
+    for (const [id, name] of Object.entries(state.chatLayout.groups || {}).sort((a, b) => a[1].localeCompare(b[1]))) {
+      if (id !== node.groupId) addSessionMenuAction(name, () => place(id));
+    }
+    addSessionMenuAction("Новая группа…", () => editChatGroupName(trigger, null, node.key));
+    showSessionMenu(trigger);
+  }
+
+  function editChatGroupName(trigger, group, chatKey) {
+    const menu = el.sessionMenu;
+    const form = document.createElement("form");
+    form.className = "chat-group-form";
+    form.setAttribute("role", "group");
+    form.setAttribute("aria-label", "Название группы");
+    const input = document.createElement("input");
+    input.className = "session-editor";
+    input.value = group?.title || "";
+    input.placeholder = "Название группы";
+    input.setAttribute("aria-label", "Название группы");
+    input.maxLength = 120;
+    input.required = true;
+    const save = document.createElement("button");
+    save.type = "submit";
+    save.textContent = "Сохранить";
+    const cancel = rowButton("", "Отмена", "Отмена", () => closeSessionMenu(true));
+    const error = document.createElement("span");
+    error.setAttribute("role", "alert");
+    form.append(input, save, cancel, error);
+    form.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      if (save.disabled) return;
+      save.disabled = true;
+      const data = { title: input.value.trim() };
+      if (chatKey) data.chat_key = chatKey;
+      const method = group ? "PATCH" : "POST";
+      const path = group ? "/api/chat-groups/" + group.id : "/api/chat-groups";
+      const ok = await changeChatLayout(method, path, data, error);
+      save.disabled = false;
+      if (ok && menu.contains(form)) closeSessionMenu(true);
+    });
+    menu.replaceChildren(form);
+    showSessionMenu(trigger, undefined, input);
+    input.select();
+  }
+
+  function renderChatGroup(group) {
+    const head = document.createElement("div");
+    head.className = "list-group-label named-chat-group";
+    const open = !state.collapsedChatGroups.has(group.id);
+    const button = rowButton("chat-group-toggle", (open ? "▾ " : "▸ ") + group.title, group.title, () => {
+      if (open) state.collapsedChatGroups.add(group.id);
+      else state.collapsedChatGroups.delete(group.id);
+      renderSessionList();
+      el.sessionList.querySelector('[data-chat-group="' + group.id + '"]')?.focus();
+    });
+    button.dataset.chatGroup = group.id;
+    button.setAttribute("aria-expanded", String(open));
+    head.appendChild(button);
+    const menu = el.sessionMenu;
+    const trigger = rowButton("session-menu-btn", "⋯", "Действия с группой «" + group.title + "»", () => {
+      if (menuTrigger === trigger) return closeSessionMenu(true);
+      closeSessionMenu();
+      menu.replaceChildren();
+      addSessionMenuAction("Переименовать группу", () => editChatGroupName(trigger, group));
+      addSessionMenuAction("Удалить группу…", () => {
+        menu.replaceChildren();
+        const hint = document.createElement("span");
+        hint.className = "chat-group-delete-hint";
+        hint.textContent = "Чаты из группы останутся в списке.";
+        menu.appendChild(hint);
+        addSessionMenuAction("Отмена", () => {});
+        addSessionMenuAction("Удалить группу", () => changeChatLayout("DELETE", "/api/chat-groups/" + group.id), true);
+        showSessionMenu(trigger, undefined, menu.children[1]);
+      }, true);
+      showSessionMenu(trigger);
+    });
+    trigger.setAttribute("aria-haspopup", "menu");
+    trigger.setAttribute("aria-expanded", "false");
+    head.appendChild(trigger);
+    el.sessionList.appendChild(head);
+    if (open) group.rows.forEach((node) => renderTreeNode(node, false, false, group.id));
+  }
+
   let menuTrigger = null;
   function closeSessionMenu(focus = false) {
     el.sessionMenu.hidden = true;
@@ -758,26 +1128,42 @@
     menuTrigger = null;
   }
 
+  function showSessionMenu(trigger, point, focus) {
+    const menu = el.sessionMenu;
+    menuTrigger = trigger;
+    trigger.setAttribute("aria-expanded", "true");
+    menu.hidden = false;
+    const rect = trigger.getBoundingClientRect();
+    const bounds = menu.getBoundingClientRect();
+    const x = point?.clientX ?? rect.right - bounds.width;
+    const y = point?.clientY ?? rect.bottom;
+    menu.style.left = Math.max(4, Math.min(x, window.innerWidth - bounds.width - 4)) + "px";
+    menu.style.top = Math.max(4, Math.min(y, window.innerHeight - bounds.height - 4)) + "px";
+    (focus || menu.children[0])?.focus();
+  }
+
   function openSessionMenu(node, trigger, attention, point) {
     closeSessionMenu();
     if (state.deleteId && state.deleteId !== node.item.id) resetDelete();
     const menu = el.sessionMenu;
     const s = node.item;
     menu.replaceChildren();
-    function action(label, run, dangerous = false) {
-      const button = rowButton(dangerous ? "danger" : "", label, label, () => {
-        closeSessionMenu(true);
-        return run();
-      });
-      button.setAttribute("role", "menuitem");
-      menu.appendChild(button);
+    const action = addSessionMenuAction;
+    if (state.chatLayout && !s.deleted_at && !s.archived && node.source !== "peer_run") {
+      action(node.pinnedAt ? "Открепить чат" : "Закрепить чат", () => changeChatLayout("PATCH", "/api/chat-layout",
+        { chat_key: node.key, pinned: !node.pinnedAt }));
+      action("Переместить в группу…", () => openChatGroupPicker(node, trigger));
     }
     if (s.deleted_at) {
       action("Восстановить", () => restoreSession(s.id));
       action("Удалить навсегда…", () => askDelete(s), true);
     } else if (node.source === "gateway") {
-      if (attention) {
+      if (attention && (node.hasAlert || !node.unreadReply)) {
         action("Снять из «Требуют внимания»", () => patchMetadata(s.id, { attention_dismissed: true }));
+      }
+      if (node.unreadReply) {
+        const replyId = s.last_reply_event_id || s.unread_reply_event_id || s.last_event_id || 0;
+        if (replyId) action("Отметить ответ прочитанным", () => patchMetadata(s.id, { read_reply_event_id: replyId }));
       }
       if (wideEnough()) action("Открыть во второй колонке", () => openSecondaryNode(node));
       action("Переименовать", () => {
@@ -786,15 +1172,23 @@
         if (title) editField(s, "title", title);
       });
       action(s.archived ? "Из архива" : "В архив", () => patchMetadata(s.id, { archived: !s.archived }));
-      if (!s.sleeping && !["working", "starting", "awaiting_permission"].includes(s.status) &&
+      if (s.provider === "antigravity" && !s.sleeping && !["working", "starting", "awaiting_permission"].includes(s.status) &&
           ![state, secondary].some((chat) => chat.activeSession?.id === s.id && chat.queuedMessages.length)) {
         action("Усыпить", () => patchMetadata(s.id, {}, { sleep: true }));
+      }
+      const copyId = s.native_session_id || s.id;
+      if (copyId) {
+        action("Скопировать ID сессии", () => copyTextToClipboard(copyId, `ID сессии скопирован: ${copyId.slice(0, 8)}`));
       }
       const separator = document.createElement("div");
       separator.setAttribute("role", "separator");
       menu.appendChild(separator);
       action("Удалить…", () => askDelete(s), true);
     } else if (node.source === "native") {
+      if (attention && node.hasErrorAlert && state.chatLayout) {
+        action("Снять из «Требуют внимания»", () => changeChatLayout("PATCH", "/api/chat-layout",
+          { chat_key: node.key, dismiss_peer_errors: true }, "Не удалось снять отметку"));
+      }
       if (wideEnough()) action("Открыть во второй колонке", () => openSecondaryNode(node));
       const source = s.profile || s.provider;
       const sourceLabel = R.PROVIDER_LABELS[source] || source;
@@ -850,29 +1244,19 @@
         action("Скопировать ID запуска", () => copyTextToClipboard(s.run_id, `ID запуска скопирован: ${s.run_id.slice(0, 16)}`));
       }
     }
-    if (!menu.children.length) return;
-    menuTrigger = trigger;
-    trigger.setAttribute("aria-expanded", "true");
-    menu.hidden = false;
-    const rect = trigger.getBoundingClientRect();
-    const bounds = menu.getBoundingClientRect();
-    const x = point?.clientX ?? rect.right - bounds.width;
-    const y = point?.clientY ?? rect.bottom;
-    menu.style.left = Math.max(4, Math.min(x, window.innerWidth - bounds.width - 4)) + "px";
-    menu.style.top = Math.max(4, Math.min(y, window.innerHeight - bounds.height - 4)) + "px";
-    menu.children[0].focus();
+    if (menu.children.length) showSessionMenu(trigger, point);
   }
 
   function renderGatewayRow(s, compact) {
     const row = document.createElement("div");
-    row.className = `session-item${state.activeSession?.id === s.id ? " active" : ""}`;
+    row.className = `session-item${tabSelection().sessionId === s.id ? " active" : ""}`;
     row.dataset.sessionId = s.id;
     const main = document.createElement("div");
     main.className = "session-item-main";
     const status = s.sleeping ? { tone: "muted", label: "Спит" } : R.chatStatus(s.status);
     const badge = s.task_key ? `<span class="task-badge">${R.escapeHtml(s.task_key)}</span>` : "";
     main.innerHTML = compact || `<div class="session-item-title">${R.escapeHtml(s.title || "Без названия")}</div>`
-      + `<div class="session-item-sub"><span class="prov-tag">${R.escapeHtml(R.PROVIDER_LABELS[s.provider] || s.provider)}</span>${badge}<span class="chat-status ${status.tone}">${R.escapeHtml(status.label)}</span><span>${R.escapeHtml(formatShortDate(s.updated_at))}</span></div>`;
+      + `<div class="session-item-sub"><span class="chat-status ${status.tone}">${R.escapeHtml(status.label)}</span><span class="prov-tag">${R.escapeHtml(R.PROVIDER_LABELS[s.provider] || s.provider)}</span>${badge}<span>${R.escapeHtml(formatShortDate(s.updated_at))}</span></div>`;
     if (s.deleted_at) {
       const sub = document.createElement("div");
       sub.className = "session-item-sub";
@@ -947,31 +1331,41 @@
 
   function openTreeItem(node) {
     const item = node.item;
-    if (node.source === "gateway" || item.gateway_session_id) return openSession(item.gateway_session_id || item.id);
+    const id = item.gateway_session_id || (node.source === "gateway" ? item.id : "");
+    if (tabs.enabled && (id || node.source === "native")) return openInTab(item, id);
+    if (id) return openSession(id);
     if (node.source === "native") return previewHistoryItem(item);
     showBanner("Вызов выполняется, запись разговора ещё создаётся…", false);
     return Promise.all([loadHistory(), loadSessions()]);
   }
 
   function openHandoffSource(from) {
+    const separate = tabs.enabled || tabs.view === "session";
+    if (separate && from.gatewayId) return openInTab(null, from.gatewayId);
     if (from.gatewayId) return openSession(from.gatewayId);
     const session = state.sessions.find((s) => R.nativeKey(s.provider, s.native_session_id) === from.nativeKey);
-    if (session) return openSession(session.id);
+    if (session) return separate ? openInTab(session, session.id) : openSession(session.id);
     const item = state.historyItems.find((h) => R.nativeKey(h.provider, h.native_id) === from.nativeKey);
+    if (separate && item) return openInTab(item, item.gateway_session_id);
     if (item) return item.gateway_session_id ? openSession(item.gateway_session_id) : previewHistoryItem(item);
+    if (separate && from.nativeKey) {
+      const [, provider, native_id] = from.nativeKey.split(":");
+      if (native_id) return openInTab({ provider, native_id });
+    }
     showBanner("Исходный чат отсутствует в списке.", false);
   }
 
   const callPlural = new Intl.PluralRules("ru");
-  function renderTreeNode(node, duplicate = false, attention = false) {
+  function renderTreeNode(node, duplicate = false, attention = false, groupId = "") {
     const { item } = node;
     const profile = item.profile || item.provider;
     const provider = R.escapeHtml(R.PROVIDER_LABELS[profile] || profile);
     const title = R.escapeHtml(item.title || item.short_id || item.native_id || "Без названия");
     const status = R.chatStatus(node.status);
-    const compact = item.link_kind === "peer" || node.source === "peer_run";
+    const compact = item.link_kind === "peer" || node.source === "peer_run" || (node.depth > 0 && Boolean(node.handoffFrom));
     const mode = peerModes[item.peer_mode];
-    const peerMarkup = compact && `<div class="peer-line">↳ ${mode ? R.escapeHtml(mode) : ""} <span class="prov-tag">${provider}</span><span class="chat-status ${status.tone}" title="${R.escapeAttr(status.label)}" aria-label="${R.escapeAttr(status.label)}"></span><span class="session-item-title">${title}</span></div>`;
+    const peerPrefix = node.depth > 0 && node.handoffFrom ? "↳ ⇄" : `↳ ${mode ? R.escapeHtml(mode) : ""}`;
+    const peerMarkup = compact && `<div class="peer-line">${peerPrefix} <span class="prov-tag">${provider}</span><span class="chat-status ${status.tone}" title="${R.escapeAttr(status.label)}" aria-label="${R.escapeAttr(status.label)}"></span><span class="session-item-title">${title}</span></div>`;
     let row;
     if (node.source === "gateway") {
       row = renderGatewayRow(item, peerMarkup);
@@ -987,9 +1381,11 @@
       if (node.source === "native") {
         row.dataset.historyId = item.provider + ":" + item.native_id;
         if (item.gateway_session_id) row.dataset.sessionId = item.gateway_session_id;
-        const selected = item.gateway_session_id && item.gateway_session_id === state.activeSession?.id;
+        const selected = tabSelection();
+        const isSel = (item.gateway_session_id && item.gateway_session_id === selected.sessionId)
+          || (selected.historyKey && selected.historyKey === R.nativeKey(item.provider, item.native_id));
         const preview = state.previewHistory;
-        if (selected || (preview && row.dataset.historyId === preview.provider + ":" + preview.native_id)) row.classList.add("active");
+        if (isSel || (preview && row.dataset.historyId === preview.provider + ":" + preview.native_id)) row.classList.add("active");
       }
     }
     row.addEventListener("click", () => {
@@ -1017,6 +1413,7 @@
     row.dataset.nodeKey = node.key;
     row.dataset.depth = String(node.depth);
     if (duplicate) row.classList.add("duplicate-row");
+    if (node.isHandoffAncestor) row.classList.add("handoff-ancestor-row");
     row.tabIndex = 0;
     row.addEventListener("keydown", (event) => {
       if (event.target === row && (event.key === "Enter" || event.key === " ")) {
@@ -1036,13 +1433,46 @@
       if (tooltip) label.title = tooltip;
       extras.appendChild(label);
     }
+    if (node.unreadReply) tag("Новый ответ");
+    if (node.groupTitle && node.groupId !== groupId) tag(node.groupTitle, "Группа: " + node.groupTitle);
     if (item.link_confidence === "inferred") tag("предположительно", "Связь определена по времени, папке и провайдеру");
     if (node.depthBadge) tag(node.depthBadge);
     if (compact && item.sleeping) tag("Спит");
     if (node.orphanParentLabel) tag("↳ от " + node.orphanParentLabel);
-    if (node.handoffFrom) {
-      const label = "⇄ из " + (node.handoffFrom.label || "чата");
-      extras.appendChild(rowButton("tree-btn handoff-link", label, label, () => openHandoffSource(node.handoffFrom)));
+    if (node.isHandoffAncestor) tag("передан", "Старый чат из цепочки передачи");
+    else if (node.supersededBy) {
+      const next = node.supersededBy;
+      const nextProv = R.PROVIDER_LABELS[next.item.profile || next.item.provider] || next.item.provider || "";
+      const caption = nextProv ? `передан → ${nextProv}` : "передан →";
+      extras.appendChild(rowButton("tree-btn handoff-superseded-btn", caption, "Перейти к актуальному продолжению",
+        () => openTreeItem(next)));
+    }
+    if (node.handoffHistory?.length) {
+      const n = node.handoffHistory.length;
+      const firstPrev = node.handoffHistory[0];
+      const prevProv = R.PROVIDER_LABELS[firstPrev.item.profile || firstPrev.item.provider] || firstPrev.item.provider || "";
+      const arrow = node.handoffExpanded ? "▾" : "▸";
+      const label = n === 1
+        ? `${arrow} ⇄ из ${prevProv || "предыдущего чата"}`
+        : `${arrow} ⇄ история (${n})`;
+      const chain = node.handoffHistory.map((h) => R.PROVIDER_LABELS[h.item.profile || h.item.provider] || h.item.provider).reverse().join(" → ");
+      const button = rowButton("tree-btn handoff-toggle", label, `Цепочка передачи: ${chain}`, () => {
+        state.handoffExpandedOverrides.set(node.key, !node.handoffExpanded);
+        renderSessionList();
+      });
+      button.setAttribute("aria-expanded", String(node.handoffExpanded));
+      extras.appendChild(button);
+    } else if (node.handoffFrom) {
+      const from = node.handoffFrom;
+      const curTitle = String(item.title || "").replace(/\s+/g, " ").trim();
+      const srcTitle = String(from.label || "").replace(/\s+/g, " ").trim();
+      const sameTitle = Boolean(curTitle && srcTitle && curTitle === srcTitle);
+      const srcProv = from.provider ? (R.PROVIDER_LABELS[from.provider] || from.provider) : "";
+      const label = sameTitle
+        ? "⇄ из " + (srcProv || "исходного чата")
+        : "⇄ из " + (from.label || srcProv || "чата");
+      const tooltip = "⇄ из " + (srcProv ? `${srcProv}: ` : "") + (from.label || "чата");
+      extras.appendChild(rowButton("tree-btn handoff-link", label, tooltip, () => openHandoffSource(from)));
     }
     if (node.descendantCount) {
       const n = node.descendantCount;
@@ -1066,11 +1496,13 @@
     }
     if (extras.children.length) main.appendChild(extras);
     el.sessionList.appendChild(row);
-    if (node.expanded) node.children.forEach((child) => renderTreeNode(child, false, attention));
+    if (node.expanded) node.children.forEach((child) => renderTreeNode(child, false, attention, groupId));
+    if (node.handoffExpanded) node.handoffHistory.forEach((anc) => renderTreeNode(anc, false, false, groupId));
     if (node.groupExpanded) node.duplicates.forEach((child) => renderTreeNode(child, true));
   }
 
   function renderSessionList() {
+    if (tabs.view === "session") return;
     el.listDeleted.hidden = !state.deletedCount && state.listMode !== "deleted";
     el.listDeleted.textContent = `Удалённые (${state.deletedCount})`;
     el.listArchive.hidden = !state.archivedCount && state.listMode !== "archive";
@@ -1083,13 +1515,26 @@
     if (state.editing && state.editing.host !== el.metaEditor) return;
     el.sessionList.innerHTML = "";
     const scope = folderKey(listCwd());
-    const tree = R.buildSessionTree({ sessions: state.sessions.filter((s) => !scope || folderKey(s.project_cwd || s.cwd) === scope),
-      historyItems: state.historyItems.filter((s) => !scope || folderKey(s.cwd) === scope),
-      activePeerRuns: state.activePeerRuns.filter((r) => !scope || folderKey(r.cwd) === scope),
+    const selected = tabSelection();
+    const sessionIds = new Set(state.sessions.map((s) => s.id));
+    const scopedHistory = state.historyItems.filter((s) => !scope || folderKey(s.cwd) === scope ||
+      sessionIds.has(s.gateway_session_id) || sessionIds.has(s.parent_gateway_id));
+    const nativeKeys = new Set([
+      ...state.sessions.filter((s) => s.native_session_id).map((s) => R.nativeKey(s.provider, s.native_session_id)),
+      ...scopedHistory.filter((h) => h.native_id).map((h) => R.nativeKey(h.provider, h.native_id)),
+    ]);
+    const tree = R.buildSessionTree({
+      sessions: state.sessions,
+      historyItems: scopedHistory,
+      chatLayout: state.chatLayout || {},
+      activePeerRuns: state.activePeerRuns.filter((r) => !scope || folderKey(r.cwd) === scope
+        || (r.parent_gateway_id && sessionIds.has(r.parent_gateway_id))
+        || (r.parent_native_key && nativeKeys.has(r.parent_native_key))),
       filters: { q: state.historyQuery, provider: state.historyProviderFilter, listMode: state.listMode,
         noErrors: state.noErrors, hideSleeping: state.hideSleeping,
         groupDuplicates: state.groupDuplicates, groupExpanded: state.groupExpanded,
-        treeExpandedOverrides: state.treeExpandedOverrides, activeSessionId: state.openingId || state.activeSession?.id } });
+        treeExpandedOverrides: state.treeExpandedOverrides, handoffExpandedOverrides: state.handoffExpandedOverrides,
+        activeSessionId: selected.sessionId, activeNativeKey: selected.historyKey } });
     state.sessionTree = tree;
     if (state.historyQuery.trim() && state.listMode === "all") renderSearchResults();
     const deleted = state.listMode === "deleted";
@@ -1103,8 +1548,8 @@
       : state.listMode === "archive" ? "Архив"
       : (state.listMode === "all" && state.historyIndexing) ? "Недавние чаты · индексирую…"
       : "Недавние чаты";
-    const sections = [["Требуют внимания", tree.attention], [recentLabel, tree.recent]];
-    state.renderedSelection = state.openingId || state.activeSession?.id || "";
+    const sections = [["Закреплённые", tree.pinned || []], ["Требуют внимания", tree.attention], [recentLabel, tree.recent]];
+    state.renderedSelection = selected.sessionId || "";
     state.groupSelectionIds.clear();
     for (const main of tree.recent.filter((node) => node.duplicates.length)) {
       const members = [main, ...main.duplicates];
@@ -1114,18 +1559,19 @@
       }
     }
     for (const [label, rows] of sections) {
+      if (rows === tree.recent && tree.namedGroups?.length) tree.namedGroups.forEach(renderChatGroup);
       if (!rows.length && !(rows === tree.recent && state.listMode === "all" && state.historyIndexing)) continue;
       const head = document.createElement("div");
       head.className = "list-group-label";
       head.textContent = label;
-      if (rows === tree.attention && rows.some(containsGatewayError)) {
+      if ((rows === tree.attention || rows === tree.pinned) && rows.some(containsGatewayError)) {
         head.appendChild(rowButton("section-action-btn", "Снять ошибки", "Снять ошибки", dismissErrors));
       }
       el.sessionList.appendChild(head);
-      rows.forEach((node) => renderTreeNode(node, false, rows === tree.attention));
+      rows.forEach((node) => renderTreeNode(node, false, rows === tree.attention || rows === tree.pinned));
     }
     if (state.listMode === "all" && !state.historyQuery.trim() &&
-        (!state.historySupported || !sections.some(([, rows]) => rows.length))) {
+        (!state.historySupported || (!(tree.namedGroups?.length) && !sections.some(([, rows]) => rows.length)))) {
       const hint = document.createElement("p");
       hint.className = "empty-hint";
       hint.textContent = state.historySupported ? "Чатов по фильтру не найдено."
@@ -1393,6 +1839,7 @@
       chip.appendChild(x);
       chat.view.attachments.appendChild(chip);
     });
+    if (chat === state) updateSessionTab();
   }
 
   function shortPath(p) {
@@ -1450,9 +1897,14 @@
           appendMessage(msg, chat);
         }
         break;
+      case "status":
       case "session_status":
         if (chat.activeSession && statusIsCurrent) {
           chat.activeSession.status = payload.status || chat.activeSession.status;
+          if (chat.reviewMessageId && chat.activeSession.status !== "idle") {
+            chat.reviewMessageId = null;
+            showSessionBanner(chat);
+          }
           if (!state.globalSessions) {
             const listed = state.sessions.find((s) => s.id === chat.activeSession.id);
             if (listed) listed.status = chat.activeSession.status;
@@ -1533,12 +1985,15 @@
           }
         }
         if (statusIsCurrent) {
+          chat.reviewMessageId = payload.review_message_id || null;
           if (payload.stop_reason === "error") showBanner(chat.sessionError, true, chat);
+          else if (canReviewCodex(chat)) showSessionBanner(chat);
           chat.pendingPermissions.clear();
           renderPermissions(chat);
         }
         refreshChatControls(chat);
-        if (payload.reply && Number.isSafeInteger(ev.event_id)) {
+        const displayedReply = payload.reply ?? (payload.stop_reason === "end_turn" && finished?.text?.trim());
+        if (displayedReply && Number.isSafeInteger(ev.event_id)) {
           chat.renderedReplyEventId = Math.max(chat.renderedReplyEventId || 0, ev.event_id);
           markReplyRead(chat);
         }
@@ -1670,17 +2125,37 @@
     return state.projectCwd || (state.filterByCwd ? state.workspaceCwd : "");
   }
 
+  function sessionsInFolder(rows, folder) {
+    if (!folder) return rows;
+    const children = new Map();
+    const included = new Set();
+    for (const session of rows) {
+      if (folderKey(session.project_cwd || session.cwd) === folder) included.add(session.id);
+      const parent = session.parent_session_id || session.parent_gateway_id;
+      if (parent && ["peer", "handoff", "transfer"].includes(session.link_kind)) {
+        if (!children.has(parent)) children.set(parent, []);
+        children.get(parent).push(session.id);
+      }
+    }
+    // Set iteration also visits newly included descendants and terminates on cycles.
+    for (const parent of included) {
+      for (const child of children.get(parent) || []) included.add(child);
+    }
+    return rows.filter((session) => included.has(session.id));
+  }
+
   function syncGlobalList() {
     const folder = folderKey(listCwd());
     const rows = state.listMode === "deleted" ? state.deletedRows :
       state.listMode === "archive" ? state.archiveRows : state.globalSessions;
-    state.sessions = [...rows.values()].filter((s) => !folder || folderKey(s.project_cwd || s.cwd) === folder).map((s) => {
+    const linkedRows = [...rows.values()].map((s) => {
       const linked = state.sessionLinks.get(s.id);
       if (!linked?.link_kind || (s.link_kind && s.link_kind !== linked.link_kind)) return s;
       return { ...linked, ...s, link_kind: s.link_kind || linked.link_kind,
-        parent_gateway_id: s.parent_session_id || linked.parent_gateway_id,
+        parent_gateway_id: s.parent_session_id || linked.parent_gateway_id || linked.parent_session_id,
         parent_native_key: s.parent_native_key || linked.parent_native_key };
-    }).sort(byUpdated);
+    });
+    state.sessions = sessionsInFolder(linkedRows, folder).sort(byUpdated);
     state.archivedCount = folder ? state.archiveCounts.get(folder) || 0
       : [...state.archiveCounts.values()].reduce((a, b) => a + b, 0);
     state.deletedCount = folder ? state.deletedCounts.get(folder) || 0
@@ -1864,6 +2339,21 @@
     }
   }
 
+  function syncOpenSession(chat, row) {
+    const current = chat.activeSession;
+    if (!row || current?.id !== row.id || compareSessionVersion(row, current) < 0) return;
+    const changed = ["model", "effort", "mode"].some((key) => key in row && current[key] !== row[key]);
+    Object.assign(current, row);
+    updateContextStats(row, chat);
+    if (changed && !state.savingSettings.has(hostKey(row.id))) {
+      if (chat === secondary) renderSecondarySettings();
+      else {
+        renderModelAndEffortOptions();
+        renderPermissionModes(current.mode);
+      }
+    }
+  }
+
   function handleGlobalEvent(event) {
     const p = event.payload || {};
     const epochChanged = state.globalEpoch && event.epoch && state.globalEpoch !== event.epoch;
@@ -1877,22 +2367,15 @@
       }
       state.globalAfter = p.through_event_id ?? event.event_id ?? 0;
       state.globalSessions = new Map((p.sessions || []).filter((s) => !s.archived && !s.deleted_at).map((s) => [s.id, s]));
-      const active = state.globalSessions.get(state.activeSession?.id);
-      if (active && compareSessionVersion(active, state.activeSession) >= 0) {
-        Object.assign(state.activeSession, active);
-        updateContextStats(active);
-      }
-      const right = state.globalSessions.get(secondary.activeSession?.id);
-      if (right && compareSessionVersion(right, secondary.activeSession) >= 0) {
-        Object.assign(secondary.activeSession, right);
-        updateContextStats(right, secondary);
-      }
+      for (const chat of [state, secondary]) syncOpenSession(chat, state.globalSessions.get(chat.activeSession?.id));
       const counts = Object.entries(p.archived_by_cwd || { "": p.archived_count || 0 });
       state.archiveCounts = new Map(counts.map(([cwd, n]) => [folderKey(cwd), n]));
       state.deletedCounts = new Map(Object.entries(p.deleted_by_cwd || { "": p.deleted_count || 0 })
         .map(([cwd, n]) => [folderKey(cwd), n]));
       state.archiveRows.clear();
       state.deletedRows.clear();
+      if (p.settings) applyGatewaySettings(p.settings);
+      if (p.chat_layout) acceptChatLayout(p.chat_layout);
       syncGlobalList();
       if (epochChanged) {
         for (const chat of [state, secondary]) {
@@ -1914,6 +2397,15 @@
       notifyPermission(p);
       return;
     }
+    if (event.type === "chat_layout") {
+      if (acceptChatLayout(p)) renderSessionList();
+      loadHistory().catch(() => {});
+      return;
+    }
+    if (event.type === "settings_updated") {
+      applyGatewaySettings(p);
+      return;
+    }
     if (event.type !== "session_updated" && event.type !== "session_deleted") return;
     const session = p.session;
     const id = session?.id || p.session_id;
@@ -1931,16 +2423,9 @@
       closeRemovedChat(id);
     }
     if (session) {
-      if (secondary.activeSession?.id === id && compareSessionVersion(session, secondary.activeSession) >= 0) {
-        Object.assign(secondary.activeSession, session);
-        updateContextStats(session, secondary);
-      }
       const rows = session.deleted_at ? state.deletedRows : session.archived ? state.archiveRows : state.globalSessions;
       rows.set(id, session);
-      if (state.activeSession?.id === id && compareSessionVersion(session, state.activeSession) >= 0) {
-        Object.assign(state.activeSession, session);
-        updateContextStats(session);
-      }
+      for (const chat of [state, secondary]) syncOpenSession(chat, session);
     }
     if (p.archived_delta) {
       const cwd = folderKey(session?.project_cwd || session?.cwd || p.cwd);
@@ -2017,16 +2502,13 @@
       const current = chat.activeSession;
       if (!current || !rows.has(current.id)) continue;
       const latest = currentRows.get(current.id);
-      if (latest && compareSessionVersion(latest, current) >= 0) {
-        Object.assign(current, latest);
-        updateContextStats(latest, chat);
-      }
+      syncOpenSession(chat, latest);
     }
     if (state.globalSessions) {
       syncGlobalList();
       return;
     }
-    state.sessions = [...rows.values()];
+    state.sessions = sessionsInFolder([...rows.values()], folderKey(listCwd()));
     state.archivedCount = count;
     state.deletedCount = deletedCount;
     renderSessionList();
@@ -2107,6 +2589,7 @@
       }
       el.projectFilter.replaceChildren(placeholder, ...options);
       el.projectFilter.value = state.projectCwd;
+      updateSidebarFiltersButton();
       if (res._indexing && attempt < 8) {
         setTimeout(() => { if (token === state.projectRequest) loadProjects(attempt + 1); }, 2500);
       }
@@ -2117,8 +2600,15 @@
     return state.projectCwd || state.taskDraft?.cwd || state.workspaceCwd || ".";
   }
 
-  function renderDraftWorktree() {
-    byId("draft-worktree").hidden = Boolean(state.activeSession || state.previewHistory || state.openingId);
+  function updateHeaderChrome() {
+    const button = byId("btn-design");
+    button.hidden = navigatorOnly() || !designEnabled() || !design.available;
+    if (button.hidden) showDesignPanel(false);
+    updateWorktreeControls();
+  }
+
+  function updateWorktreeControls() {
+    byId("draft-worktree").hidden = navigatorOnly() || Boolean(state.activeSession || state.previewHistory || state.openingId);
     const loaded = draftGit?.cwd === draftCwd() ? draftGit : null;
     const git = loaded?.is_git === true;
     const available = state.models.filter((item) => item.supported && item.available);
@@ -2135,7 +2625,7 @@
     worktreeChoice.checked = false;
     const check = { cwd, pending: true };
     draftGit = check;
-    renderDraftWorktree();
+    updateWorktreeControls();
     try {
       const result = await bridge.request("GET", "/api/projects/git?" + new URLSearchParams({ cwd }));
       Object.assign(check, result);
@@ -2143,7 +2633,7 @@
       check.error = "Не удалось проверить папку для отдельной копии.";
     } finally {
       check.pending = false;
-      if (draftGit === check) renderDraftWorktree();
+      if (draftGit === check) updateWorktreeControls();
     }
   }
 
@@ -2253,7 +2743,7 @@
   function confirmWorktreeRemoval(chat) {
     const session = chat.activeSession;
     if (!session?.worktree_path || removal?.busy) return;
-    removal = { id: session.id, force: false };
+    removal = { id: session.id, force: false, confirmToken: "" };
     byId("worktree-remove-status").textContent = "Git удалит копию и ветку " + session.worktree_branch + ".";
     byId("worktree-blockers").replaceChildren();
     const button = byId("btn-worktree-confirm");
@@ -2270,7 +2760,9 @@
     run.busy = button.disabled = true;
     let active = false;
     try {
-      const { session } = await bridge.request("POST", sessionPath(run.id) + "/worktree/remove", { force: run.force });
+      const payload = { force: run.force };
+      if (run.force && run.confirmToken) payload.confirm_token = run.confirmToken;
+      const { session } = await bridge.request("POST", sessionPath(run.id) + "/worktree/remove", payload);
       reviews.delete(hostKey(run.id, host));
       if (host !== state.host) return;
       for (const row of [state.activeSession, secondary.activeSession, state.globalSessions?.get(run.id),
@@ -2305,6 +2797,7 @@
         }
         active = blockers.active;
         run.force = !active;
+        run.confirmToken = !active && typeof err.data?.confirm_token === "string" ? err.data.confirm_token : "";
         button.textContent = run.force ? "Удалить с изменениями" : "Удалить копию";
       }
     } finally {
@@ -2574,6 +3067,8 @@
     chat.retrying = false;
     chat.retryButton = null;
     chat.sessionError = "";
+    chat.reviewMessageId = null;
+    chat.reviewPending = false;
     chat.refusalFallback = null;
     chat.previewHistory = null;
     chat.messages = [];
@@ -2615,6 +3110,9 @@
   }
 
   async function previewHistoryItem(item, chat = state) {
+    if (chat === state && opensSeparateTab(item.gateway_session_id, R.nativeKey(item.provider, item.native_id))) {
+      return openInTab(item, item.gateway_session_id);
+    }
     if (chat === state) {
       showMobileChat(true);
       el.sidebar.classList.remove("drawer-open");
@@ -2638,6 +3136,15 @@
       const res = await bridge.request("GET",
         `/api/history/${encodeURIComponent(item.provider)}/${encodeURIComponent(item.native_id)}?max_messages=100`);
       if (token !== chat.openToken) return;
+      if (res?.item) {
+        chat.previewHistory = res.item;
+        if (chat === state) {
+          const provider = historyTarget(res.item);
+          if (provider) el.selProvider.value = provider;
+          renderModelAndEffortOptions();
+        }
+        refreshChatControls(chat);
+      }
       chat.messages = Array.isArray(res?.messages) ? res.messages : [];
       showBanner(res?.truncated ? "Показаны последние 100 сообщений этого чата." : "", false, chat);
       renderTimeline(chat);
@@ -2666,19 +3173,19 @@
   function copyTextToClipboard(text, notice) {
     if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) return;
     return navigator.clipboard.writeText(String(text || "")).then(() => {
-      if (notice) showBanner(notice, false);
+      if (notice) showBanner(notice, false, state, 2000);
     }).catch(() => {});
   }
 
   async function openHistoryForContinue({ transfer, item, explicitTarget }, chat = state) {
     const sourceItem = item || chat.previewHistory;
     if (!sourceItem) return;
-    const fromMenu = Boolean(item && item !== chat.previewHistory);
-    if (fromMenu) {
-      ++chat.openToken;
-      detachStream(chat);
-    }
+    const fromMenu = Boolean(item && !sameHistory(item, chat.previewHistory));
+    const openSeparate = chat === state && (navigatorOnly() ||
+      ((tabs.enabled || tabs.view === "session") && fromMenu) || (tabs.view === "session" && transfer));
     const token = chat.openToken;
+    const request = Symbol();
+    chat.continueRequest = request;
     const target = explicitTarget
       || (chat === secondary && sourceItem.requires_context_transfer ? historyTarget(sourceItem)
         : transfer ? el.selProvider.value : sourceItem.profile || sourceItem.provider);
@@ -2695,17 +3202,21 @@
     try {
       const res = await bridge.request("POST",
         `/api/history/${encodeURIComponent(sourceItem.provider)}/${encodeURIComponent(sourceItem.native_id)}/open`, body);
-      if (token !== chat.openToken || !res?.session) return;
-      await Promise.all([loadSessions(), loadHistory()]);
-      if (token !== chat.openToken) return;
-      await openSession(res.session.id, chat);
+      if (token !== chat.openToken || request !== chat.continueRequest || !res?.session) return;
+      if (openSeparate) return openInTab(res.session, res.session.id);
+      if (tabs.view !== "session") await Promise.all([loadSessions(), loadHistory()]);
+      if (token !== chat.openToken || request !== chat.continueRequest) return;
+      await openSession(res.session.id, chat, null, R.nativeKey(sourceItem.provider, sourceItem.native_id));
       if (chat.activeSession?.id === res.session.id) chat.view.inputText.focus();
     } catch (err) {
-      if (token === chat.openToken) showBanner(`Не удалось продолжить чат: ${err.message}`, true, chat);
+      if (token === chat.openToken && request === chat.continueRequest) showBanner(`Не удалось продолжить чат: ${err.message}`, true, chat);
     }
   }
 
-  async function openSession(sessionId, chat = state, snapshot = null) {
+  async function openSession(sessionId, chat = state, snapshot = null, historyKey = "") {
+    if (chat === state && opensSeparateTab(sessionId, historyKey)) {
+      return openInTab(null, sessionId);
+    }
     if (chat === state) {
       showMobileChat(true);
       el.sidebar.classList.remove("drawer-open");
@@ -2744,7 +3255,7 @@
     chat.openingId = "";
     chat.activeSession = res.session;
     chat.streamEpoch = res.epoch || state.globalEpoch;
-    chat.renderedReplyEventId = res.session.last_reply_event_id || 0;
+    chat.renderedReplyEventId = res.session.last_reply_event_id || res.session.unread_reply_event_id || 0;
     chat.contextStats = res.context_stats || null;
     if (!chat.contextStats) updateContextStats(res.session, chat);
     const sameEpoch = !res.epoch || !state.globalEpoch || res.epoch === state.globalEpoch;
@@ -2770,8 +3281,11 @@
       el.selProvider.value = chat.activeSession.provider;
       renderModelAndEffortOptions();
       renderPermissionModes(chat.activeSession.mode);
+    } else if (chat === secondary) {
+      renderSecondarySettings();
     }
     chat.sessionError = res.last_error || (res.session.status === "error" ? "Ошибка выполнения" : "");
+    chat.reviewMessageId = res.review_message_id || null;
     chat.refusalFallback = res.refusal_fallback || null;
     showSessionBanner(chat);
     markSelectedRow();
@@ -2786,7 +3300,7 @@
   function markReplyRead(chat) {
     const session = chat.activeSession;
     const eventId = chat.renderedReplyEventId;
-    if (document.visibilityState === "hidden" || !state.quotaVisible || !session || session.deleted_at ||
+    if (navigatorOnly() || document.visibilityState === "hidden" || !state.quotaVisible || !session || session.deleted_at ||
         (chat === state && mobileChats() && !shell.classList.contains("web-show-chat")) ||
         !eventId || eventId <= (session.read_reply_event_id || 0) || eventId === chat.readReplyRequest ||
         (chat === secondary && (!state.secondaryOpen || !wideEnough()))) return;
@@ -2868,16 +3382,21 @@
     const provider = el.selHandoffProvider.value;
     const model = el.selHandoffModel.value;
     if (!provider) return;
+    const entry = state.models.find((m) => m.provider === provider);
+    const allowedModes = entry?.permission_modes?.length ? entry.permission_modes : LEGACY_PERMISSION_MODES;
+    const selectedMode = el.selHandoffMode?.value;
+    const mode = allowedModes.some((item) => item.id === selectedMode) ? selectedMode : modeForOtherChat(provider);
+    const body = { provider, model, mode };
+    const effort = el.selHandoffEffort?.value || "";
+    const hasModelCatalog = Boolean(entry && ((Array.isArray(entry.models) && entry.models.length) || entry.default_model));
+    if (effort || hasModelCatalog) body.effort = effort;
     el.btnHandoffGo.disabled = true;
     try {
-      const res = await bridge.request("POST", `/api/sessions/${encodeURIComponent(state.activeSession.id)}/handoff`, {
-        provider,
-        model,
-        mode: modeForOtherChat(),
-      });
+      const res = await bridge.request("POST", `/api/sessions/${encodeURIComponent(state.activeSession.id)}/handoff`, body);
       if (token !== state.openToken) return;
       el.handoffBar.hidden = true;
       if (res && res.session) {
+        if (tabs.enabled || tabs.view === "session") return openInTab(res.session, res.session.id);
         await loadSessions();
         if (token !== state.openToken) return;
         await openSession(res.session.id);
@@ -2991,7 +3510,7 @@
           mode,
           cwd: draftCwd(),
           ...(!worktreeChoice.disabled && worktreeChoice.checked ? { worktree: true } : {}),
-          title: text.slice(0, 64),
+          title: R.draftTitle(text),
           task_key: state.taskDraft?.taskKey || "",
           ...(state.taskDraft?.projectId && !state.projectCwd ? { project_id: state.taskDraft.projectId,
             cwd: state.taskDraft.cwd || undefined } : {}),
@@ -3018,6 +3537,7 @@
         text,
         idempotency_key: idempotencyKey,
         attachments,
+        for_user: true,
         delivery: immediate ? "immediate" : (busy ? "queue" : "default"),
       });
       if (token !== chat.openToken) return true;
@@ -3087,31 +3607,42 @@
     }
   }
 
-  async function syncSessionSettings(fields = { model: el.selModel.value, effort: el.selEffort.value }) {
-    if (!state.activeSession || isSessionBusy()) return;
-    const sessionId = state.activeSession.id;
+  async function syncSessionSettings(fields, chat = state) {
+    if (!chat.activeSession || isSessionBusy(chat)) return;
+    const sessionId = chat.activeSession.id;
     const host = state.host;
     const key = hostKey(sessionId, host);
     if (state.savingSettings.has(key)) return;
+    const payload = fields || (chat === state
+      ? { model: el.selModel.value, effort: el.selEffort.value }
+      : { model: secondary.view.selModel.value, effort: secondary.view.selEffort.value });
     state.savingSettings.add(key);
-    updateControls();
+    refreshChatControls(chat);
     try {
-      const res = await bridge.request("PATCH", `/api/sessions/${encodeURIComponent(sessionId)}`, fields);
-      if (host === state.host && state.activeSession?.id === sessionId && res && res.session) {
+      const res = await bridge.request("PATCH", `/api/sessions/${encodeURIComponent(sessionId)}`, payload);
+      if (host === state.host && chat.activeSession?.id === sessionId && res && res.session) {
         const { model, effort, mode } = res.session;
-        Object.assign(state.activeSession, { model, effort, mode });
-        renderModelAndEffortOptions();
-        renderPermissionModes(mode);
+        Object.assign(chat.activeSession, { model, effort, mode });
+        if (chat === state) {
+          renderModelAndEffortOptions();
+          renderPermissionModes(mode);
+        } else {
+          renderSecondarySettings();
+        }
       }
     } catch (err) {
-      if (host === state.host && state.activeSession?.id === sessionId) {
-        renderModelAndEffortOptions();
-        renderPermissionModes(state.activeSession.mode);
-        showBanner(`Не удалось обновить параметры: ${err.message}`, true);
+      if (host === state.host && chat.activeSession?.id === sessionId) {
+        if (chat === state) {
+          renderModelAndEffortOptions();
+          renderPermissionModes(chat.activeSession.mode);
+        } else {
+          renderSecondarySettings();
+        }
+        showBanner(`Не удалось обновить параметры: ${err.message}`, true, chat);
       }
     } finally {
       state.savingSettings.delete(key);
-      if (host === state.host) updateControls();
+      if (host === state.host) refreshChatControls(chat);
     }
   }
 
@@ -3151,7 +3682,7 @@
   }
 
   function wideEnough() {
-    return (shell.clientWidth ?? window.innerWidth) >= 980;
+    return !navigatorOnly() && tabs.view !== "session" && (shell.clientWidth ?? window.innerWidth) >= 980;
   }
 
   function markSecondaryRow(row, key) {
@@ -3183,6 +3714,7 @@
     byId("secondary-history-bar").hidden = !chat.previewHistory;
     byId("btn-secondary-promote").disabled = !session && !chat.previewHistory;
     byId("secondary-composer").hidden = !session;
+    updateSecondarySettingsState();
     const busy = isSessionBusy(chat);
     byId("btn-secondary-stop").hidden = !busy;
     byId("btn-secondary-queue").hidden = !busy;
@@ -3314,6 +3846,18 @@
     byId("btn-secondary-close").addEventListener("click", closeSecondary);
     byId("btn-secondary-resume").addEventListener("click", () => openHistoryForContinue({ transfer: false }, secondary));
     byId("btn-secondary-stop").addEventListener("click", () => interruptTurn(secondary));
+    secondary.view.selModel?.addEventListener("change", () => {
+      if (!secondary.activeSession) return;
+      fillEffortList(secondary.view.selEffort, secondary.activeSession.provider,
+        secondary.view.selModel.value, secondary.view.selEffort.value, secondary.activeSession);
+      updateSecondarySettingsState();
+      return syncSessionSettings(undefined, secondary);
+    });
+    secondary.view.selEffort?.addEventListener("change", () => syncSessionSettings(undefined, secondary));
+    secondary.view.selMode?.addEventListener("change", () => {
+      updateSelectTitle(secondary.view.selMode, "Режим разрешений второго чата");
+      return syncSessionSettings({ mode: secondary.view.selMode.value }, secondary);
+    });
     const send = () => sendMessage(false, null, secondary);
     secondary.view.btnSend.addEventListener("click", send);
     byId("btn-secondary-queue").addEventListener("click", send);
@@ -3331,7 +3875,7 @@
       const now = wideEnough();
       if (wide === now) return;
       wide = now;
-      renderDraftWorktree();
+      updateWorktreeControls();
       closeSessionMenu();
       renderSessionList();
       if (!state.secondaryOpen) return;
@@ -3586,11 +4130,17 @@
       el.filterCwd.classList.toggle("active", !state.projectCwd && state.filterByCwd);
       el.filterAll.classList.toggle("active", !state.projectCwd && !state.filterByCwd);
       el.projectFilter.value = state.projectCwd;
+      updateSidebarFiltersButton();
     }
     function changeScope(projectCwd, filterByCwd) {
       state.projectCwd = projectCwd;
       state.filterByCwd = filterByCwd;
       paintScope();
+      if (state.globalSessions) syncGlobalList();
+      else {
+        state.sessions = sessionsInFolder(state.sessions, folderKey(listCwd()));
+        renderSessionList();
+      }
       saveSidebarFilters();
       refreshDraftGit();
       scheduleSearch();
@@ -3598,6 +4148,15 @@
     }
     paintScope();
     el.hideSleeping.checked = state.hideSleeping;
+    if (btnSidebarFilters && sidebarExtraFilters) {
+      sidebarExtraFilters.hidden = true;
+      btnSidebarFilters.setAttribute("aria-expanded", "false");
+      btnSidebarFilters.addEventListener("click", () => {
+        sidebarExtraFilters.hidden = !sidebarExtraFilters.hidden;
+        btnSidebarFilters.setAttribute("aria-expanded", String(!sidebarExtraFilters.hidden));
+      });
+      updateSidebarFiltersButton();
+    }
     el.filterCwd.addEventListener("click", () => changeScope("", true));
     el.filterAll.addEventListener("click", () => changeScope("", false));
     el.projectFilter.addEventListener("focus", () => {
@@ -3606,6 +4165,7 @@
     el.projectFilter.addEventListener("change", () => changeScope(el.projectFilter.value, state.filterByCwd));
     el.hideSleeping.addEventListener("change", () => {
       state.hideSleeping = el.hideSleeping.checked;
+      updateSidebarFiltersButton();
       saveSidebarFilters();
       renderSessionList();
     });
@@ -3617,6 +4177,7 @@
     });
     el.historyProvider.addEventListener("change", () => {
       state.historyProviderFilter = el.historyProvider.value || "";
+      updateSidebarFiltersButton();
       loadHistory().catch(() => {});
     });
     el.btnHistoryResume.addEventListener("click", () => openHistoryForContinue({ transfer: false }));
@@ -3628,12 +4189,14 @@
     el.contextHint.addEventListener("click", () => {
       if (!state.activeSession || isSessionBusy()) return;
       const hint = R.formatContextIndicator(state.contextStats, state.activeSession.provider, state.quotas, state.models);
-      if (!hint.recommendedProvider) return createNewSessionDraft();
+      if (!hint.recommendedProvider) return newChat();
       el.selHandoffProvider.value = hint.recommendedProvider;
-      renderHandoffModelOptions();
+      renderHandoffModelOptions(modeForOtherChat(el.selHandoffProvider.value));
       el.handoffBar.hidden = false;
     });
     el.selHandoffProvider.addEventListener("change", () => renderHandoffModelOptions());
+    el.selHandoffModel.addEventListener("change", () => renderHandoffEffortOptions(el.selHandoffEffort?.value));
+    el.selHandoffMode?.addEventListener("change", () => updateSelectTitle(el.selHandoffMode, "Режим разрешений целевого чата"));
     el.btnHandoffGo.addEventListener("click", () => performHandoff());
     el.btnHandoffCancel.addEventListener("click", () => { el.handoffBar.hidden = true; });
 
@@ -3647,14 +4210,52 @@
       updateControls();
       syncSessionSettings();
     });
+    el.selAutoCompact?.addEventListener("change", () => {
+      const val = el.selAutoCompact.value;
+      if (val === "custom") {
+        if (el.compactCustom) el.compactCustom.hidden = false;
+        if (el.inputAutoCompact) {
+          el.inputAutoCompact.value = state.autoCompactTokens > 0 ? String(Math.round(state.autoCompactTokens / 1000)) : "350";
+          el.inputAutoCompact.focus();
+          el.inputAutoCompact.select?.();
+        }
+        return;
+      }
+      saveAutoCompactTokens(Number(val) || 0);
+    });
+    const commitCustomAutoCompact = () => {
+      const k = Number(el.inputAutoCompact?.value);
+      if (!Number.isFinite(k) || k < 50 || k > 2000) {
+        showBanner("Укажите порог автосжатия от 50 до 2000 тыс. токенов.", true);
+        return;
+      }
+      saveAutoCompactTokens(Math.round(k) * 1000);
+    };
+    el.btnAutoCompactSave?.addEventListener("click", commitCustomAutoCompact);
+    el.btnAutoCompactCancel?.addEventListener("click", () => renderAutoCompactSetting());
+    el.inputAutoCompact?.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") { ev.preventDefault(); commitCustomAutoCompact(); }
+      if (ev.key === "Escape") { ev.preventDefault(); renderAutoCompactSetting(); }
+    });
     el.selEffort.addEventListener("change", () => syncSessionSettings());
     el.selMode.addEventListener("change", () => {
       updatePermissionModeTitle();
       return syncSessionSettings({ mode: el.selMode.value });
     });
-    el.btnNewChat.addEventListener("click", () => createNewSessionDraft());
+    tabsModeButton?.addEventListener("click", async () => {
+      if (typeof bridge.setTabsMode !== "function") return;
+      tabsModeButton.disabled = true;
+      try {
+        await bridge.setTabsMode(!tabs.enabled);
+      } catch (err) {
+        showBanner(`Не удалось переключить режим: ${err.message}`, true);
+      } finally {
+        tabsModeButton.disabled = false;
+      }
+    });
+    el.btnNewChat.addEventListener("click", newChat);
     el.btnOpenTab.addEventListener("click", () => {
-      bridge.openInNewTab(state.activeSession ? state.activeSession.id : "").catch(() => {});
+      return openInTab(state.activeSession || state.previewHistory, state.activeSession?.id);
     });
     el.btnRefreshQuotas.addEventListener("click", () => loadQuotas(true));
     document.addEventListener("visibilitychange", () => {
@@ -3668,6 +4269,10 @@
     el.btnAttachFile.addEventListener("click", () => addAttachmentFromEditor(false));
     el.btnAttachSel.addEventListener("click", () => addAttachmentFromEditor(true));
     el.btnPickFiles.addEventListener("click", async () => {
+      if (remoteInVsCode()) {
+        showBanner("Выбор локальных файлов недоступен для чата на удалённом хосте.", false);
+        return;
+      }
       try {
         const picked = await bridge.pickFiles();
         for (const item of (picked || [])) {
@@ -3681,7 +4286,7 @@
     });
     el.btnSend.addEventListener("click", () => sendMessage());
     byId("btn-design").hidden = true;
-    if (designEnabled) {
+    if (bridge.kind === "vscode") {
       showDesignPanel(false);
       byId("btn-design").addEventListener("click", () => {
         const open = byId("design-panel").hidden;
@@ -3704,6 +4309,7 @@
     el.inputText.addEventListener("input", () => {
       autoGrowInput();
       state.pendingDraftKey = "";
+      updateSessionTab();
     });
     el.inputText.addEventListener("keydown", (ev) => {
       if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") {
@@ -3718,7 +4324,11 @@
         const filePath = link.dataset.filePath || "";
         const line = link.dataset.fileLine ? Number(link.dataset.fileLine) : null;
         if (filePath) {
-          bridge.openFile(filePath, line).catch((err) => showBanner(err.message, true, chat));
+          if (remoteInVsCode()) {
+            showBanner(`Файл находится на удалённом хосте (${state.host?.label || state.host?.host_id}): ${filePath}`, false, chat);
+          } else {
+            bridge.openFile(filePath, line).catch((err) => showBanner(err.message, true, chat));
+          }
         }
         return;
       }
@@ -3744,15 +4354,34 @@
         bootstrap();
       } else if (eventName === "open_session" && typeof payload?.sessionId === "string" && /^[\w-]{1,64}$/.test(payload.sessionId)
           && (payload.hostId || "") === (remoteInVsCode() ? state.host.host_id : "")) {
-        openSession(payload.sessionId);
+        openSession(payload.sessionId, state, null, payload.historyKey || "");
+      } else if (eventName === "tabs_mode") {
+        setTabsMode(payload.enabled);
+      } else if (eventName === "tab_selected") {
+        tabs.selected = payload || {};
+        if (navigatorOnly()) renderSessionList();
       } else if (eventName === "visibility") {
         state.quotaVisible = payload.visible;
-        if (payload.visible && state.unsubscribeGlobal) subscribeSessionList();
-        markReplyRead(state);
-        markReplyRead(secondary);
+        if (payload.visible) {
+          if (state.unsubscribeGlobal) subscribeSessionList();
+          if (tabs.view === "session" && state.activeSession && !state.activeSession.deleted_at) {
+            state.unsubscribeStream?.();
+            attachStream(state.activeSession.id, state.lastEventId);
+          }
+          markReplyRead(state);
+          markReplyRead(secondary);
+        }
         scheduleQuotas();
       }
     });
+  }
+
+  function updateSidebarFiltersButton() {
+    if (!btnSidebarFilters || !sidebarExtraFilters) return;
+    const count = Number(Boolean(el.historyProvider.value)) + Number(Boolean(el.projectFilter.value)) +
+      Number(Boolean(el.hideSleeping.checked));
+    btnSidebarFilters.dataset.active = String(count > 0);
+    btnSidebarFilters.textContent = count ? `Фильтры (${count})` : "Фильтры";
   }
 
   function renderHosts(hosts, selected) {
@@ -3767,8 +4396,9 @@
     select.value = select.dataset.selected = selected;
     const current = rows.find((host) => host.host_id === selected);
     if (current) select.dataset.online = String(Boolean(current.online));
+    select.title = Array.from(select.children).find((opt) => opt.value === select.value)?.textContent || "";
     byId("web-host-label").hidden = !rows.length;
-    byId("web-host-controls").hidden = !webMode && !rows.length;
+    byId("web-host-controls").hidden = !webMode && rows.length <= 1 && (!rows[0] || Boolean(rows[0].online));
   }
 
   function scheduleHosts() {
@@ -3839,6 +4469,7 @@
     state.autoRouting = false;
     design.capture = design.next = null;
     design.seen = "";
+    design.available = false;
     byId("btn-design").hidden = true;
     byId("design-preview").hidden = true;
     byId("design-image").replaceChildren();
@@ -3865,27 +4496,50 @@
       const cfg = await bridge.getConfig();
       if (boot !== state.bootstrapToken) return;
       state.quotaVisible = !cfg || cfg.visible !== false;
-      let initialSessionId = cfg?.initialSessionId;
+      tabs.view = cfg?.view || "board";
+      tabs.selected = cfg?.selectedTab || {};
+      shell.classList.toggle("tab-session", tabs.view === "session");
+      if (tabsModeButton) tabsModeButton.hidden = webMode || (tabs.view !== "sidebar" && tabs.view !== "board");
+      if (!webMode && cfg && typeof cfg.tabsMode === "boolean") setTabsMode(cfg.tabsMode);
+      const initialHost = cfg?.sessionTab?.hostId || cfg?.initialHostId || "";
+      let initialSessionId = switched ? "" : cfg?.sessionTab?.sessionId || cfg?.initialSessionId || "";
+      const initialHistoryKey = switched ? "" : cfg?.sessionTab?.historyKey || cfg?.initialHistoryKey || "";
+      if (tabs.view === "session") {
+        const { status: _status, ...savedTarget } = cfg?.sessionTab || {};
+        const sessionTab = { ...savedTarget, sessionId: initialSessionId, historyKey: initialHistoryKey,
+          hostId: switched ? (remoteInVsCode() ? state.host.host_id : "") : initialHost };
+        bridge.setState({ ...bridge.getState(), sessionTab });
+        tabs.reported = "";
+      }
       if (webMode) {
         renderHosts(cfg?.hosts || [], cfg?.hostId || "");
         state.host = state.hosts.find((host) => host.host_id === cfg?.hostId) || null;
       } else if (bridge.listHosts && !switched) {
         const hosts = await bridge.listHosts().catch(() => state.hosts);
         if (boot !== state.bootstrapToken) return;
-        const initial = cfg?.initialHostId;
-        state.host ??= hosts.find((host) => host.host_id === initial) || hosts.find((host) => host.local) || null;
-        if (initial && state.host?.host_id !== initial) initialSessionId = "";
+        state.host ??= hosts.find((host) => host.host_id === initialHost) ||
+          (tabs.view === "session" && initialHost ? { host_id: initialHost, local: false, online: false } :
+            hosts.find((host) => host.local)) || null;
+        if (initialHost && state.host?.host_id !== initialHost) initialSessionId = "";
         bridge.setHost(state.host);
         renderHosts(hosts, state.host?.host_id || "");
       } else if (switched) {
         renderHosts(state.hosts, state.host.host_id);
       }
       scheduleHosts();
-      state.workspaceCwd = remoteInVsCode() ? "" : (cfg?.workspaceCwd || "");
+      const queryCwd = webMode ? (webQuery.get("cwd") || "") : "";
+      state.workspaceCwd = remoteInVsCode() ? "" : (queryCwd || cfg?.workspaceCwd || "");
       state.taskTrackerUrl = (cfg?.taskTrackerUrl || (webMode ? window.location?.origin : "") || "").replace(/\/+$/, "");
       if (!token && taskKeyPattern.test(cfg?.taskKey || "")) {
-        state.taskDraft = { taskKey: cfg.taskKey, projectId: cfg.projectId || "", cwd: cfg.workspaceCwd };
-        if (cfg.workspaceCwd) state.projectCwd = cfg.workspaceCwd;
+        const draftCwdVal = queryCwd || cfg.workspaceCwd || "";
+        state.taskDraft = { taskKey: cfg.taskKey, projectId: cfg.projectId || "", cwd: draftCwdVal };
+        if (draftCwdVal) state.projectCwd = draftCwdVal;
+      } else if (queryCwd && !state.projectCwd) {
+        state.projectCwd = queryCwd;
+      }
+      if (!webMode && !remoteInVsCode() && cfg?.gatewayCompatibility && cfg.gatewayCompatibility.compatible === false) {
+        setConnDot("warn", "Несовместимый локальный шлюз");
+        showBanner(cfg.gatewayCompatibility.reason, true);
       }
       if (bridge.kind === "web") {
         el.btnOpenTab.hidden = true;
@@ -3898,6 +4552,19 @@
       }
       const health = await bridge.request("GET", "/api/health");
       if (boot !== state.bootstrapToken) return;
+      if (state.host && !state.host.local && state.hosts.length) {
+        const idx = state.hosts.findIndex((item) => item.host_id === state.host.host_id);
+        if (idx >= 0) {
+          const current = state.hosts[idx];
+          const attention = Number.isInteger(health?.attention_count) ? health.attention_count : current.attention_count;
+          if (!current.online || attention !== current.attention_count) {
+            const updated = { ...current, online: true, attention_count: attention };
+            state.hosts = state.hosts.map((item, i) => (i === idx ? updated : item));
+            state.host = updated;
+            renderHosts(state.hosts, state.host.host_id);
+          }
+        }
+      }
       if (state.globalEpoch && health?.epoch && health.epoch !== state.globalEpoch) {
         state.globalAfter = 0;
         state.sessionLinks.clear();
@@ -3905,16 +4572,26 @@
         state.deletedRows.clear();
       }
       state.globalEpoch = health?.epoch || state.globalEpoch;
-      byId("btn-design").hidden = !designEnabled() || !health?.design_mode;
+      design.available = Boolean(health?.design_mode);
+      updateHeaderChrome();
       setConnDot("ok", "Шлюз доступен");
       showHostStatus();
-      showBanner("", false);
-      await Promise.all([loadModels(), loadQuotas(), loadSessions(), loadHistory(), loadProjects(), refreshDraftGit()]);
+      if (!(!webMode && !remoteInVsCode() && cfg?.gatewayCompatibility && cfg.gatewayCompatibility.compatible === false)) {
+        showBanner("", false);
+      }
+      const lists = tabs.view === "session" ? [] : [loadSessions(), loadHistory(), loadChatLayout()];
+      const draft = !navigatorOnly() && !selectedId && !initialSessionId && !state.previewHistory && !initialHistoryKey;
+      if (tabs.view !== "session" || draft) lists.push(loadProjects());
+      if (draft) lists.push(refreshDraftGit());
+      await Promise.all([loadModels(), loadSettings(), loadQuotas(), ...lists]);
       if (boot !== state.bootstrapToken) return;
       let opening;
-      if (token !== state.openToken || state.previewHistory || (token && !selectedId && !switched)) {
+      if (navigatorOnly() || token !== state.openToken || state.previewHistory || (token && !selectedId && !switched)) {
         updateControls();
-      } else if (selectedId || (initialSessionId && !switched)) {
+      } else if (tabs.view === "session" && !selectedId && !initialSessionId && initialHistoryKey) {
+        const [, provider, native_id] = initialHistoryKey.split(":");
+        opening = previewHistoryItem({ provider, native_id });
+      } else if (selectedId || initialSessionId) {
         const wanted = selectedId || initialSessionId;
         const direct = state.sessions.find((s) => s.id === wanted || (s.native_session_id && s.native_session_id === wanted));
         const hist = !direct ? state.historyItems.find((h) => h.native_id === wanted || h.gateway_session_id === wanted) : null;
@@ -3925,13 +4602,13 @@
           if (byTask) opening = openSession(byTask.id);
           else createNewSessionDraft();
         } else opening = openSession(wanted);
-      } else if (state.taskDraft) {
+      } else if (tabs.view !== "session" && state.taskDraft) {
         const byTask = state.taskDraft.taskKey
           ? state.sessions.find((s) => !s.deleted_at && s.task_key === state.taskDraft.taskKey)
           : null;
         if (byTask) opening = openSession(byTask.id);
         else createNewSessionDraft();
-      } else if (state.sessions.length && !mobileChats()) {
+      } else if (tabs.view !== "session" && !tabs.enabled && state.sessions.length && !mobileChats()) {
         opening = openSession(state.sessions[0].id);
       } else {
         updateControls();

@@ -1,4 +1,4 @@
-"""Antigravity ACP over stdio with one-time permission decisions."""
+"""Antigravity ACP over stdio with permission decisions."""
 import json
 import time
 
@@ -62,11 +62,24 @@ def read_only_mcp(tool):
 
 class AcpClient:
     label = "Antigravity"
+    MODE_MAP = {
+        "default": "auto",
+        "bypass": "auto",
+        "accept-edits": "accept-edits",
+        "manual": "default",
+        "deny": "default",
+        "plan": "plan",
+    }
 
-    def __init__(self, command, env, cwd):
+    def __init__(self, command, env, cwd, *, skip_permissions=False):
         self.cwd = cwd
         self.permission_timeout = permission_timeout(env)
-        self.child = Child([*command, "acp"], cwd, env)
+        self.skip_permissions = bool(skip_permissions)
+        self.compact_override = env.get("AGY_CLI_AUTO_COMPACT_OVERRIDE")
+        args = [*command, "acp"]
+        if self.skip_permissions:
+            args.append("--dangerously-skip-permissions")
+        self.child = Child(args, cwd, env)
         self.native_id = ""
         self.request_id = 0
         self.config = None
@@ -177,6 +190,8 @@ class AcpClient:
 
     def configure(self, session, turn):
         mode, model, effort = (session[key] for key in ("mode", "model", "effort"))
+        self.deny_permissions = mode == "deny"
+        mode = self.MODE_MAP.get(mode, mode)
         if self.settings == (mode, model, effort):
             return
         if not self.select(turn, {"mode"}, mode):
@@ -206,10 +221,9 @@ class AcpClient:
         self.settings = mode, model, effort
 
     def run(self, session, turn, prompt):
-        self.deny_permissions = session["mode"] == "deny"
         if self.config is None:
             self.initialize(session, turn)
-        self.configure({**session, "mode": "default"} if self.deny_permissions else session, turn)
+        self.configure(session, turn)
         self.tools.clear()
         result = self.rpc("session/prompt", turn,
                           {"sessionId": self.native_id, "prompt": [{"type": "text", "text": prompt}]},
@@ -277,13 +291,22 @@ class AcpClient:
                 continue
             if not kind and native_option.replace("-", "_") in ("allow_once", "approve_once"):
                 kind = "allow_once"
+            elif not kind and native_option.replace("-", "_") in ("allow_always", "approve_always", "always"):
+                kind = "allow_always"
             elif kind in (None, "reject") and native_option in ("reject", "deny", "reject_once"):
                 kind = "reject_once"
-            if kind == "reject_once" or kind == "allow_once" and (not self.plan or safe_read):
+            if (kind == "reject_once"
+                    or kind == "allow_once" and (not self.plan or safe_read)
+                    or kind == "allow_always" and self.skip_permissions and not self.plan):
                 options.setdefault(kind, native_option)
                 labels.setdefault(kind, str(option.get("name") or kind))
             if option.get("kind") == "allow_once":
                 auto_options.append(native_option)
+        if self.skip_permissions and not self.plan and not self.deny_permissions:
+            auto_allow = options.get("allow_once") or options.get("allow_always")
+            if auto_allow:
+                self.send(id=rpc_id, result={"outcome": {"outcome": "selected", "optionId": auto_allow}})
+                return
         if (len(auto_options) == 1 and read_only_mcp(tool)
                 and sum(option.get("optionId") == auto_options[0] for option in native_options) == 1):
             auto_allow = auto_options[0]

@@ -12,7 +12,9 @@
     "Other"
   ],
   "main": "./extension.js",
-  "activationEvents": [],
+  "activationEvents": [
+    "onWebviewPanel:pultOrch.sessionTab"
+  ],
   "contributes": {
     "viewsContainers": {
       "activitybar": [
@@ -90,6 +92,11 @@
           "type": "string",
           "default": "",
           "description": "Путь к корню репозитория Orchestra Chat (пусто — автопоиск рядом с расширением)."
+        },
+        "pultOrch.dataDir": {
+          "type": "string",
+          "default": "",
+          "description": "Путь к каталогу данных шлюза (.local/orch-gateway) отдельно от кода (пусто — внутри pultDir)."
         },
         "pultOrch.taskTrackerUrl": {
           "type": "string",

@@ -14,7 +14,7 @@
         <button type="button" class="icon-btn" id="btn-sidebar" title="Список чатов" aria-label="Список чатов">☰</button>
         <button type="button" class="btn web-chat-back" id="btn-chat-back" hidden>← Чаты</button>
         <div class="web-host-controls" id="web-host-controls" hidden>
-          <label id="web-host-label" hidden>Хост <select id="web-host" aria-label="Хост чата"></select></label>
+          <label id="web-host-label" hidden><span class="host-label-text">Хост</span> <select id="web-host" aria-label="Хост чата"></select></label>
           <span id="web-host-status" role="status" hidden></span>
           <button type="button" class="btn small" id="btn-host-retry" hidden>Переподключить</button>
         </div>
@@ -26,9 +26,28 @@
             <span>Разрешения</span>
             <select id="sel-mode" title="Режим разрешений" aria-label="Режим разрешений" disabled></select>
           </label>
+          <label class="permission-mode" for="sel-auto-compact">
+            <span>Автосжатие</span>
+            <select id="sel-auto-compact" title="Объём контекста для автосжатия (токены)" aria-label="Порог контекста для автосжатия">
+              <option value="0">Выкл</option>
+              <option value="120000">120k</option>
+              <option value="200000">200k</option>
+              <option value="300000">300k</option>
+              <option value="350000">350k</option>
+              <option value="500000">500k</option>
+              <option value="custom">Своё…</option>
+            </select>
+          </label>
+          <span class="compact-custom" id="compact-custom" hidden>
+            <input id="input-auto-compact" type="number" min="50" max="2000" step="10" placeholder="350" aria-label="Порог автосжатия в тысячах токенов">
+            <span>k</span>
+            <button type="button" class="btn small primary" id="btn-auto-compact-save">OK</button>
+            <button type="button" class="btn small ghost" id="btn-auto-compact-cancel" title="Отмена">×</button>
+          </span>
         </div>
         <div class="topbar-actions">
           <button type="button" class="btn small" id="btn-design" aria-controls="design-panel" aria-expanded="false" hidden>Design Mode</button>
+          <button type="button" class="btn small" id="btn-tabs-mode" title="Открывать чаты в отдельных вкладках VS Code" aria-pressed="false" hidden>Вкладки</button>
           <button type="button" class="btn small" id="btn-split-view" title="Открыть вторую колонку для параллельного чата" aria-controls="secondary-pane" aria-pressed="false">2 колонки</button>
           <button type="button" class="btn small ghost" id="btn-handoff" title="Передать этот чат другой модели" hidden>Передать ⇄</button>
           <button type="button" class="btn small" id="btn-new-chat" title="Новый чат">+ Чат</button>
@@ -66,6 +85,11 @@
         <span>Передать в:</span>
         <select id="sel-handoff-provider" aria-label="Целевой провайдер"></select>
         <select id="sel-handoff-model" aria-label="Целевая модель"></select>
+        <select id="sel-handoff-effort" aria-label="Целевое усилие"></select>
+        <label class="permission-mode" for="sel-handoff-mode">
+          <span>Разрешения</span>
+          <select id="sel-handoff-mode" title="Режим разрешений целевого чата" aria-label="Целевой режим разрешений"></select>
+        </label>
         <button type="button" class="btn small primary" id="btn-handoff-go">Передать</button>
         <button type="button" class="btn small ghost" id="btn-handoff-cancel">Отмена</button>
       </div>
@@ -80,6 +104,7 @@
         </div>
       </div>
     </header>
+    <div class="banner" id="navigator-notice" role="status" hidden></div>
 
     <div class="body-split">
       <aside class="sidebar" id="sidebar" aria-label="История чатов">
@@ -89,21 +114,24 @@
         </div>
         <div class="sidebar-search">
           <input id="history-search" type="search" aria-label="Поиск по чатам и сообщениям" placeholder="Поиск по чатам…" autocomplete="off" spellcheck="false">
-          <select id="history-provider" aria-label="Фильтр провайдера">
-            <option value="">Все CLI</option>
-            <option value="claude">Claude</option>
-            <option value="codex">Codex</option>
-            <option value="antigravity">Antigravity</option>
-            <option value="kimi">Kimi</option>
-            <option value="qwen">Qwen</option>
-            <option value="droid">Droid</option>
-          </select>
+          <button type="button" class="btn small ghost" id="btn-sidebar-filters" aria-controls="sidebar-extra-filters" aria-expanded="false" title="Фильтры по CLI, проектам и спящим чатам">Фильтры</button>
         </div>
-        <div class="sidebar-search project-filters">
-          <select id="project-filter" aria-label="Фильтр по проекту">
-            <option value="">Проекты</option>
-          </select>
-          <label><input id="hide-sleeping" type="checkbox"> Скрыть спящие</label>
+        <div class="sidebar-extra-filters" id="sidebar-extra-filters" hidden>
+          <div class="sidebar-extra-row">
+            <select id="history-provider" aria-label="Фильтр провайдера">
+              <option value="">Все CLI</option>
+              <option value="claude">Claude</option>
+              <option value="codex">Codex</option>
+              <option value="antigravity">Antigravity</option>
+              <option value="kimi">Kimi</option>
+              <option value="qwen">Qwen</option>
+              <option value="droid">Droid</option>
+            </select>
+            <select id="project-filter" aria-label="Фильтр по проекту">
+              <option value="">Проекты</option>
+            </select>
+          </div>
+          <label class="sleep-toggle"><input id="hide-sleeping" type="checkbox"> Скрыть спящие</label>
         </div>
         <div class="list-filters" aria-label="Фильтры чатов">
           <button type="button" class="seg-btn" id="list-all" aria-pressed="true">Все</button>
@@ -195,6 +223,14 @@
           <button type="button" class="btn small ghost" id="btn-secondary-promote">В основную ⇄</button>
           <button type="button" class="icon-btn" id="btn-secondary-close" aria-label="Закрыть вторую колонку" title="Закрыть вторую колонку">×</button>
         </header>
+        <div class="secondary-settings" id="secondary-settings" hidden>
+          <select id="sel-secondary-model" aria-label="Модель второго чата"></select>
+          <select id="sel-secondary-effort" aria-label="Усилие второго чата"></select>
+          <label class="permission-mode" for="sel-secondary-mode">
+            <span>Разрешения</span>
+            <select id="sel-secondary-mode" title="Режим разрешений второго чата" aria-label="Режим разрешений второго чата"></select>
+          </label>
+        </div>
         <div class="banner" id="secondary-banner" hidden></div>
         <div class="deleted-bar" id="secondary-deleted-bar" hidden></div>
         <div class="history-bar" id="secondary-history-bar" hidden>

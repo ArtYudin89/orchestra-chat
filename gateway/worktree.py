@@ -12,6 +12,7 @@ import tempfile
 from .store import ApiError, encode
 
 
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 NOT_GIT = "Папка не под git: отдельная копия (worktree) недоступна, файлы общие"
 MAX_OUTPUT = 2 * 1024 * 1024
 MAX_UNTRACKED = 200
@@ -23,12 +24,13 @@ def git(cwd, *args, error="Не удалось выполнить операци
     # A gateway launched from a Git hook must still use the requested repository.
     env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
     env["GIT_OPTIONAL_LOCKS"] = "0"
+    options = {"creationflags": NO_WINDOW} if os.name == "nt" else {}
     try:
         with tempfile.TemporaryFile() as output:
             result = subprocess.run(
                 ["git", "-c", "core.longpaths=true", "-C", str(cwd), *args],
                 env=env, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.DEVNULL,
-                timeout=20, check=False,
+                timeout=20, check=False, **options,
             )
             if result.returncode:
                 raise ApiError(status, error)
@@ -182,14 +184,23 @@ def blockers(session, active):
     path = Path(session["worktree_path"])
     branch = "refs/heads/" + session["worktree_branch"]
     refs = [branch] if branch.encode() in git(repo, "for-each-ref", "--format=%(refname)", branch).splitlines() else []
+    digest = hashlib.sha256(encode([str(path), branch, session["worktree_base_sha"]]).encode())
     if registered(session) and path.is_dir():
-        for entry in status_entries(path, ignored=True).split(b"\0"):
+        status = status_entries(path, ignored=True)
+        digest.update(status)
+        digest.update(git(path, "diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z", "HEAD", "--"))
+        for entry in status.split(b"\0"):
             if entry:
+                file_state(path, entry[3:], digest)
                 (untracked if entry[:2] in (b"??", b"!!") else dirty).append(decode(entry[3:]))
-        refs.append(decode(git(path, "rev-parse", "HEAD")).strip())
+        head = decode(git(path, "rev-parse", "HEAD")).strip()
+        digest.update(head.encode())
+        refs.append(head)
     commits = git(repo, "rev-list", *refs, "^" + session["worktree_base_sha"], "--") if refs else b""
-    return dict(active=bool(active), dirty_files=dirty, untracked_files=untracked,
-                unmerged_commits=decode(commits).splitlines())
+    blocked = dict(active=bool(active), dirty_files=dirty, untracked_files=untracked,
+                   unmerged_commits=decode(commits).splitlines())
+    digest.update(encode(blocked).encode())
+    return blocked, digest.hexdigest()
 
 
 def remove(session, *, force=False):

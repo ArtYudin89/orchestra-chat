@@ -198,6 +198,7 @@
         return data?.hosts || [];
       },
       setHost(host) { remoteHost = host && !host.local ? host.host_id : ""; },
+      isRemoteHost() { return Boolean(remoteHost); },
       getConfig() {
         return callHost("get_config");
       },
@@ -239,8 +240,22 @@
       pickFiles() {
         return callHost("pick_files");
       },
-      openInNewTab(sessionId) {
-        return callHost("open_in_tab", { sessionId: sessionId || "", hostId: remoteHost });
+      openInNewTab(sessionId, historyKey, title, status = "") {
+        return callHost("open_in_tab", {
+          sessionId: sessionId || "",
+          historyKey: historyKey || "",
+          title: title || "",
+          hostId: remoteHost,
+          status,
+        });
+      },
+      reportTabSession({ status, ...target }, statusEventId, statusEpoch) {
+        const sessionTab = { ...target, hostId: remoteHost };
+        vscodeApi.setState({ ...vscodeApi.getState(), sessionTab });
+        vscodeApi.postMessage({ type: "tab_session", payload: { ...sessionTab, status, statusEventId, statusEpoch } });
+      },
+      setTabsMode(enabled) {
+        return callHost("tabs_mode", { enabled: Boolean(enabled) });
       },
       restartGateway() {
         return callHost("restart_gateway");

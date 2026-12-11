@@ -30,8 +30,11 @@ PERMISSION_SETTINGS = {
 SANDBOX_TYPES = {"workspace-write": "workspaceWrite", "read-only": "readOnly"}
 
 
-def command_line(command):
-    return [*command, "app-server", "--stdio"]
+def command_line(command, auto_compact_tokens=0):
+    args = [*command, "app-server", "--stdio"]
+    if auto_compact_tokens:
+        args.extend(("-c", f"model_auto_compact_token_limit={auto_compact_tokens}"))
+    return args
 
 
 class CodexTurn:
@@ -246,7 +249,8 @@ class CodexTurn:
 
 
 def run(command, env, session, turn, prompt):
-    child = Child(command_line(command), session["cwd"], env)
+    threshold = getattr(turn, "auto_compact_tokens", 0)
+    child = Child(command_line(command, threshold), session["cwd"], env)
     client = CodexTurn(child, session, turn)
     try:
         client.run(prompt)

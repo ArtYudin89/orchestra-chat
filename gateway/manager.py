@@ -8,16 +8,16 @@ import secrets
 import threading
 import time
 
-from . import claude_client, codex_client, droid_client, qwen_client, worktree
+from . import claude_client, codex_client, droid_client, qwen_client, titler, worktree
 from .acp_client import AcpClient
-from .catalog import ANTIGRAVITY_MODEL_LABELS, LABELS, SUPPORTED, permission_modes
+from .catalog import ANTIGRAVITY_MODEL_LABELS, LABELS, SUPPORTED, permission_modes, upgrade_codex_model
 from .history import IMPORT_LIMIT, History, history_settings, is_antigravity_ide, native_provider
 from .kimi_client import KimiClient
 from .locks import KIMI_PROVIDER, ProviderBusy
 from .peer_tree import TASK_KEY, native_key
 from .process import Cancelled, ClientError
 from . import refusal as safety
-from .store import ACTIVE, ApiError, encode, project_id, stamp
+from .store import ACTIVE, AUTO_COMPACT_MAX, AUTO_COMPACT_MIN, ApiError, encode, project_id, stamp
 
 
 LOG = logging.getLogger("gateway")
@@ -31,9 +31,15 @@ BUSY = "Сессия занята активным ходом."
 REROUTE_QUEUE = "q_reroute_"
 REROUTE_POLL = 20
 REROUTE_WAIT = 4 * 3600
-DEFAULT_AUTOSLEEP_SEC = 1800
+DEFAULT_AUTOSLEEP_SEC = 600
 PRINT_CLIENTS = {"claude": claude_client.run, "codex": codex_client.run, "qwen": qwen_client.run,
                  "factory": droid_client.run, "glm-zai": droid_client.run}
+
+COMPACT_PROVIDERS = {"antigravity", "claude", "kimi"}
+
+
+def format_tokens_k(tokens):
+    return f"{round(tokens / 1000)}k" if tokens >= 1000 else str(tokens)
 
 
 def identifier(prefix):
@@ -47,9 +53,14 @@ def field(data, key, default="", limit=400):
     return value
 
 
+def normalize_title(text):
+    return " ".join(str(text or "").split())
+
+
 def settings(data, fallback, provider):
     values = {key: field(data, key, fallback.get(key, ""))
               for key in ("title", "model", "effort", "mode", "task_key")}
+    values["title"] = normalize_title(values["title"])
     if values["mode"] not in permission_modes(provider):
         raise ApiError(400, f"Режим разрешений недоступен для {LABELS[provider]}.")
     for key, pattern in (("model", MODEL), ("effort", EFFORT)):
@@ -114,9 +125,10 @@ def prompt_with_attachments(text, attachments):
 
 
 class Turn:
-    def __init__(self, manager, session, turn_id):
+    def __init__(self, manager, session, turn_id, *, for_user=False):
         self.store, self.session_id = manager.store, session["id"]
         self.id = turn_id
+        self.for_user = for_user
         self.cancelled = threading.Event()
         self.thread = None
         self.native_id = session["native_session_id"]
@@ -127,6 +139,7 @@ class Turn:
         self.permission_issue = None
         self.provider = session["provider"]
         self.context_tokens = 0
+        self.auto_compact_tokens = 0
         self.request = {}
         self.sleep_retry_at = ""
 
@@ -248,12 +261,59 @@ class Turn:
                     self.store.db.execute("UPDATE sessions SET sleeping=1,slept_at=? WHERE id=?",
                                           (self.sleep_retry_at, self.session_id))
             status = {"end_turn": "idle", "cancelled": "stopped", "error": "error"}[reason]
-            self.store.status(self.session_id, self.id, status, detail)
+            self.store.status(self.session_id, self.id, status, detail, for_user=self.for_user)
             if interrupted and has_text:
                 self.store.event(self.session_id, self.id, "notice", {"message": interrupted})
             self.store.event(self.session_id, self.id, "turn_done", {**result, "message_id": message_id,
-                                                                   "reply": has_text or bool(final_tools and reason == "end_turn")})
+                                                                   "reply": has_text or bool(final_tools and reason == "end_turn")},
+                             for_user=self.for_user)
         return reason
+
+
+class CompactTurn:
+    """Internal turn proxy for pre-turn /compact without leaking output into the user reply."""
+    def __init__(self, turn):
+        self.turn = turn
+        self.cancelled = turn.cancelled
+        self.native_id = turn.native_id
+        self.provider = turn.provider
+        self.context_tokens = 0
+        self.permission_issue = None
+
+    def record_usage(self, usage, *, fallback=False):
+        if not isinstance(usage, dict) or fallback and self.context_tokens:
+            return
+        tokens = next((usage[k] for k in ("input_tokens", "inputTokens", "prompt_tokens", "promptTokens")
+                       if type(usage.get(k)) is int and usage[k] >= 0), None)
+        if tokens is None:
+            return
+        if self.provider == "claude":
+            tokens += sum(usage[k] for k in ("cache_read_input_tokens", "cache_creation_input_tokens")
+                          if type(usage.get(k)) is int and usage[k] > 0)
+        if 0 < tokens < 2**63:
+            self.context_tokens = tokens
+
+    def set_native(self, native_id):
+        self.turn.set_native(native_id)
+        self.native_id = self.turn.native_id
+
+    def emit_delta(self, kind, delta):
+        pass
+
+    def emit_tool(self, call_id, name, status, input_value, output):
+        pass
+
+    def tool_text(self, value):
+        return self.turn.tool_text(value)
+
+    def ask(self, request):
+        return self.turn.ask(request)
+
+    def permission_decision(self, request_id):
+        return self.turn.permission_decision(request_id)
+
+    def cancel_permission(self, request_id):
+        return self.turn.cancel_permission(request_id)
 
 
 class Manager:
@@ -274,6 +334,8 @@ class Manager:
         self.autosleep_sec = autosleep_sec
         self.worktree_root = worktree_root
         self.design = None
+        self.titling = set()
+        self.title_generator = titler.generate_title
         if autosleep_sec:
             self.autosleep_worker = threading.Thread(target=self.autosleep, name="gateway-autosleep", daemon=True)
             self.autosleep_worker.start()
@@ -288,6 +350,11 @@ class Manager:
         if self.store.redactor.redact_text(cwd) != cwd:
             raise ApiError(400, "Недопустимая папка проекта.")
         fields = settings(data, {"title": title, "mode": "default", **self.catalog.defaults(provider)}, provider)
+        if provider == "codex" and fields.get("model"):
+            manifest = self.catalog.registry.items.get("codex")
+            if manifest is not None:
+                codex_models, _ = self.catalog.model_options("codex", manifest)
+                fields["model"] = upgrade_codex_model(fields["model"], codex_models)
         fields["task_key"] = task_key(data, fields["title"])
         if provider == "antigravity" and fields["model"] in ANTIGRAVITY_MODEL_LABELS and "effort" not in data:
             fields["effort"] = ""
@@ -429,12 +496,19 @@ class Manager:
             peers = self.store.db.execute("SELECT id,status FROM sessions WHERE cwd=? COLLATE NOCASE",
                                           (session["cwd"],)).fetchall()
             active = any(self.has_work(peer) for peer in peers)
-            if active or not force:
-                blocked = worktree.blockers(session, active)
-                if any(blocked.values()):
-                    raise ApiError(409, "Отдельную копию пока нельзя удалить.", blockers=blocked)
-            for peer in peers:
+            blocked, token = worktree.blockers(session, active)
+            if active or (force and data.get("confirm_token") != token) or (not force and any(blocked.values())):
+                raise ApiError(409, "Проверьте текущее состояние отдельной копии перед удалением.",
+                               blockers=blocked, confirm_token=token)
+            clients = [peer for peer in peers if peer["id"] in self.acp]
+            for peer in clients:
                 self.close_acp(peer["id"])
+            if clients:
+                # Closing a long-lived process can flush new changes to the checkout.
+                current, current_token = worktree.blockers(session, active)
+                if current_token != token:
+                    raise ApiError(409, "При остановке процесса состояние отдельной копии изменилось.",
+                                   blockers=current, confirm_token=current_token)
             worktree.remove(session, force=force)
             with self.store.transaction():
                 return self.store.clear_worktree(session_id)
@@ -618,6 +692,10 @@ class Manager:
             source = self.writable_chat(session_id)
             messages = self.store.recent_messages(session_id, 12)
         options = {key: data[key] for key in ("provider", "mode", "model", "effort") if key in data}
+        provider = field(data, "provider")
+        if "mode" not in options and source["mode"] in permission_modes(provider):
+            if provider == source["provider"] or source["mode"] != "bypass":
+                options["mode"] = source["mode"]
         fields = self.session_fields({**options, "cwd": source["cwd"], "task_key": data.get("task_key", source["task_key"])},
                                      title=source["title"], allow_missing_cwd=True)
         native = self.history.native_summary(source["provider"], source["native_session_id"])
@@ -626,11 +704,96 @@ class Manager:
             self.available(session_id)
             source = self.writable_chat(session_id)
             native_id = source["native_session_id"]
-            fields.update(link_kind="handoff", parent_session_id=source["id"],
+            fields.update(link_kind="handoff", parent_session_id=source["id"], title_source=source["title_source"],
                           parent_native_key=f"{native_provider(source['provider'])}:{native_id}" if native_id else "")
             target = self.store.create(identifier("s_"), fields)
             self.store.message(target["id"], "system", context, kind="context")
             return target
+
+    def chat_key(self, value):
+        if re.fullmatch(r"gw:s_[0-9a-f]{32}", value):
+            self.writable_chat(value[3:])
+            return value
+        prefix, provider, native_id = value.split(":", 2) if value.count(":") >= 2 else ("", "", "")
+        if prefix != "native" or provider not in SUPPORTED | {"droid"} or not NATIVE_ID.fullmatch(native_id):
+            raise ApiError(400, "Некорректный идентификатор чата.")
+        provider = native_provider(provider)
+        known = self.store.native_links().get((provider, native_id))
+        return f"gw:{known}" if known else f"native:{provider}:{native_id}"
+
+    def place_chat(self, data):
+        with self.store.transaction():
+            self.available()
+            key = self.chat_key(field(data, "chat_key"))
+            layout = self.store.chat_layout()
+            placement = layout["placements"].get(key, {})
+            if "dismiss_peer_errors" in data:
+                if data["dismiss_peer_errors"] is not True:
+                    raise ApiError(400, "Некорректное поле dismiss_peer_errors.")
+                placement["peer_errors_dismissed_at"] = stamp()
+            if "pinned" in data:
+                pinned = data["pinned"]
+                if type(pinned) is not bool:
+                    raise ApiError(400, "Некорректное поле pinned.")
+                if pinned:
+                    placement.setdefault("pinned_at", stamp())
+                else:
+                    placement.pop("pinned_at", None)
+            if "group_id" in data:
+                group_id = field(data, "group_id")
+                if group_id and group_id not in layout["groups"]:
+                    raise ApiError(404, "Группа не найдена.")
+                if group_id:
+                    placement["group_id"] = group_id
+                else:
+                    placement.pop("group_id", None)
+            if placement:
+                layout["placements"][key] = placement
+            else:
+                layout["placements"].pop(key, None)
+            return self.store.save_chat_layout(layout)
+
+    def change_chat_group(self, data, group_id="", *, delete=False):
+        with self.store.transaction():
+            self.available()
+            layout = self.store.chat_layout()
+            groups = layout["groups"]
+            if group_id and group_id not in groups:
+                raise ApiError(404, "Группа не найдена.")
+            if delete:
+                groups.pop(group_id)
+                for key, placement in list(layout["placements"].items()):
+                    if placement.get("group_id") == group_id:
+                        del placement["group_id"]
+                        if not placement:
+                            del layout["placements"][key]
+            else:
+                title = self.store.redactor.redact_text(field(data, "title", limit=120).strip())
+                if not title:
+                    raise ApiError(400, "Введите название группы.")
+                if any(name.casefold() == title.casefold() for key, name in groups.items() if key != group_id):
+                    raise ApiError(409, "Группа с таким названием уже есть.")
+                group_id = group_id or identifier("g_")
+                groups[group_id] = title
+                if "chat_key" in data:
+                    key = self.chat_key(field(data, "chat_key"))
+                    layout["placements"].setdefault(key, {})["group_id"] = group_id
+            return self.store.save_chat_layout(layout)
+
+    def update_settings(self, data):
+        with self.store.transaction():
+            self.available()
+            updated = {}
+            if "auto_compact_tokens" in data:
+                value = data["auto_compact_tokens"]
+                if type(value) is not int or (value != 0 and not (AUTO_COMPACT_MIN <= value <= AUTO_COMPACT_MAX)):
+                    raise ApiError(
+                        400,
+                        f"Порог автосжатия должен быть 0 (выкл) или от {AUTO_COMPACT_MIN // 1000}k "
+                        f"до {AUTO_COMPACT_MAX // 1000}k токенов.",
+                    )
+                updated["auto_compact_tokens"] = value
+            return self.store.save_settings(updated)
 
     def patch(self, session_id, data):
         with self.store.transaction():
@@ -642,7 +805,8 @@ class Manager:
                 raise ApiError(409, BUSY)
             fields = settings(data, session, session["provider"]) if changes_settings else {}
             if "title" in data:
-                fields["title"] = field(data, "title")
+                fields["title"] = normalize_title(field(data, "title"))
+                fields["title_source"] = "user"
             if "task_key" in data:
                 fields["task_key"] = task_key(data)
             if "archived" in data:
@@ -684,6 +848,9 @@ class Manager:
             delivery = field(data, "delivery", "default")
             if delivery not in ("default", "queue", "immediate"):
                 raise ApiError(400, "Некорректное поле delivery.")
+            for_user = data.get("for_user", False)
+            if type(for_user) is not bool:
+                raise ApiError(400, "Некорректное поле for_user.")
             key = field(data, "idempotency_key", limit=512)
             if not key:
                 raise ApiError(400, "Требуется idempotency_key.")
@@ -704,7 +871,7 @@ class Manager:
                                          or session_id in self.immediate or self.store.queue(session_id)):
                 queue_id = identifier("q_")
                 with self.store.transaction():
-                    self.store.enqueue(session_id, queue_id, self.store.key(key), text, attachments)
+                    self.store.enqueue(session_id, queue_id, self.store.key(key), text, attachments, for_user=for_user)
                     queue = self.store.queue_event(session_id)
                 return 202, {"ok": True, "queued": True, "queue_id": queue_id, "queue": queue, "duplicate": False}
             if delivery != "immediate":
@@ -725,7 +892,8 @@ class Manager:
                 raise ApiError(409, BUSY)
             if session["status"] in ACTIVE or session_id in self.turns:
                 raise ApiError(409, BUSY)
-            if queue_id and not self.store.queue_row(session_id, queue_id=queue_id):
+            queued = self.store.queue_row(session_id, queue_id=queue_id) if queue_id else None
+            if queue_id and not queued:
                 # Sent or deleted meanwhile (e.g. a reroute waiter racing the owner's «send now»).
                 raise ApiError(409, "Сообщение очереди уже отправлено или удалено.")
             text = field(data, "text", limit=1024 * 1024)
@@ -744,7 +912,8 @@ class Manager:
             command = self.catalog.command(provider)
             if not command:
                 raise ApiError(503, "CLI провайдера недоступен.")
-            turn = Turn(self, session, identifier("t_"))
+            for_user = bool(queued["for_user"]) if queued else data.get("for_user", False)
+            turn = Turn(self, session, identifier("t_"), for_user=for_user)
             turn.request = {"text": text, "attachments": attachments}
             prompt = prompt_with_attachments(text, attachments)
             if not session["native_session_id"]:
@@ -772,8 +941,76 @@ class Manager:
                 if provider == KIMI_PROVIDER:
                     self.locks.release(provider, turn.id)
                 raise
+            if (session.get("title_source", "auto") == "auto" and not session.get("turn_count")
+                    and not session.get("link_kind") and text.strip()):
+                self.schedule_auto_title(session_id, text, session.get("task_key", ""))
             extra = {k: v for k, v in (extra or {}).items() if k != "_reserved"}
             return 202, {"ok": True, "turn_id": turn.id, "message_id": message_id, "duplicate": False, **extra}
+
+    def schedule_auto_title(self, session_id, text, task_key=""):
+        if self.closed or not self.title_generator or session_id in self.titling:
+            return
+        self.titling.add(session_id)
+        threading.Thread(
+            target=self._run_auto_title,
+            args=(session_id, text, task_key),
+            name="gateway-title",
+            daemon=True,
+        ).start()
+
+    def _run_auto_title(self, session_id, text, task_key=""):
+        try:
+            generated = normalize_title(self.title_generator(
+                text, task_key, cat=self.catalog, redactor=self.store.redactor,
+            ))
+            if not generated or self.closed:
+                return
+            with self.store.transaction():
+                if self.closed:
+                    return
+                try:
+                    current = self.store.session(session_id)
+                except ApiError:
+                    return
+                if current.get("deleted_at") or current.get("title_source") != "auto":
+                    return
+                patch = {"title": generated, "title_source": "generated"}
+                if not current.get("task_key"):
+                    found = TASK_KEY.search(generated)
+                    if found:
+                        patch["task_key"] = found.group()
+                self.store.patch(session_id, patch)
+        except Exception:
+            LOG.debug("auto-title failed for %s", session_id, exc_info=True)
+        finally:
+            with self.store.changed:
+                self.titling.discard(session_id)
+
+    def start_title_backfill(self, delay=0.25):
+        if self.closed or not self.title_generator:
+            return
+        threading.Thread(
+            target=self._run_title_backfill,
+            args=(delay,),
+            name="gateway-title-backfill",
+            daemon=True,
+        ).start()
+
+    def _run_title_backfill(self, delay=0.25):
+        with self.store.changed:
+            if self.closed:
+                return
+            candidates = self.store.auto_title_candidates()
+        for idx, (session_id, text, key) in enumerate(candidates):
+            with self.store.changed:
+                if self.closed:
+                    return
+                if session_id in self.titling:
+                    continue
+                self.titling.add(session_id)
+            self._run_auto_title(session_id, text, key)
+            if delay and idx + 1 < len(candidates) and self.autosleep_stop.wait(delay):
+                return
 
     def send_immediate(self, session_id, data=None, queue_id=None):
         with self.store.changed:
@@ -823,6 +1060,64 @@ class Manager:
             self.store.db.execute("DELETE FROM queued_messages WHERE session_id=? AND id=?", (session_id, queue_id))
             return self.store.queue_event(session_id)
 
+    def _antigravity_client(self, command, env, session, current=None):
+        skip = session["mode"] == "bypass"
+        if (current is None or not current.child.running or current.skip_permissions != skip
+                or getattr(current, "compact_override", None) != env.get("AGY_CLI_AUTO_COMPACT_OVERRIDE")):
+            self.close_acp(session["id"])
+            current = AcpClient(command, env, session["cwd"], skip_permissions=skip)
+            self.acp[session["id"]] = current
+        return current
+
+    def _maybe_auto_compact(self, command, env, session, turn, prompt, threshold, *, acp_client=None):
+        provider, session_id = session["provider"], session["id"]
+        before = session.get("context_tokens") or 0
+        first_token = (prompt.strip().split(None, 1)[0].lower() if prompt.strip() else "")
+        if (not threshold or provider not in COMPACT_PROVIDERS or not session["native_session_id"]
+                or before < threshold or first_token == "/compact"):
+            return acp_client
+        with self.store.transaction():
+            self.store.event(session_id, turn.id, "notice",
+                             {"message": f"Автосжатие контекста ({format_tokens_k(before)} ≥ {format_tokens_k(threshold)})…"})
+        compact_turn = CompactTurn(turn)
+        try:
+            if provider == "antigravity":
+                acp_client = self._antigravity_client(command, env, session, acp_client)
+                acp_client.run(session, compact_turn, "/compact")
+            elif provider == KIMI_PROVIDER:
+                client = KimiClient(command, env, session["cwd"])
+                try:
+                    client.run(session, compact_turn, "/compact")
+                finally:
+                    client.close()
+            elif provider == "claude":
+                claude_client.run(command, env, session, compact_turn, "/compact")
+        except Cancelled:
+            raise
+        except ClientError as exc:
+            if provider == "antigravity":
+                self.close_acp(session_id)
+                acp_client = None
+            detail = self.store.redactor.redact_text(str(exc))
+            notice = f"Автосжатие не удалось ({detail}), продолжаю ход без сжатия."
+            with self.store.transaction():
+                self.store.message(session_id, "system", notice, kind="notice")
+                self.store.event(session_id, turn.id, "notice", {"message": notice})
+            return acp_client
+        if turn.cancelled.is_set():
+            raise Cancelled
+        with self.store.transaction():
+            if compact_turn.context_tokens > 0:
+                self.store.set_context_tokens(session_id, compact_turn.context_tokens)
+                self.store.session_updated(session_id)
+                notice = (f"Контекст автоматически сжат ({format_tokens_k(before)} → "
+                          f"{format_tokens_k(compact_turn.context_tokens)}, порог {format_tokens_k(threshold)}).")
+            else:
+                notice = f"Автосжатие контекста выполнено (было {format_tokens_k(before)}, порог {format_tokens_k(threshold)})."
+            self.store.message(session_id, "system", notice, kind="notice")
+            self.store.event(session_id, turn.id, "notice", {"message": notice})
+        return acp_client
+
     def run(self, command, session, turn, prompt):
         provider, session_id = session["provider"], session["id"]
         reason, detail = "end_turn", ""
@@ -832,10 +1127,16 @@ class Manager:
             with self.store.changed:
                 if self.turns.get(session_id) is not turn or turn.cancelled.is_set():
                     raise Cancelled
+                threshold = self.store.settings()["auto_compact_tokens"]
+            turn.auto_compact_tokens = threshold
             env = self.catalog.child_env(provider, command, session_id)
+            if provider == "antigravity" and threshold > 0:
+                env["AGY_CLI_AUTO_COMPACT_OVERRIDE"] = str(threshold)
             if provider in PRINT_CLIENTS:
+                self._maybe_auto_compact(command, env, session, turn, prompt, threshold)
                 PRINT_CLIENTS[provider](command, env, session, turn, prompt)
             elif provider == KIMI_PROVIDER:
+                self._maybe_auto_compact(command, env, session, turn, prompt, threshold)
                 client = KimiClient(command, env, session["cwd"])
                 try:
                     client.run(session, turn, prompt)
@@ -843,10 +1144,8 @@ class Manager:
                     client.close()
             else:
                 client = self.acp.get(session_id)
-                if client is None or not client.child.running:
-                    self.close_acp(session_id)
-                    client = AcpClient(command, env, session["cwd"])
-                    self.acp[session_id] = client
+                client = self._maybe_auto_compact(command, env, session, turn, prompt, threshold, acp_client=client)
+                client = self._antigravity_client(command, env, session, client)
                 try:
                     client.run(session, turn, prompt)
                 except ClientError as exc:
@@ -869,8 +1168,7 @@ class Manager:
                         self.store.event(session_id, turn.id, "notice", {"message": notice})
                     turn.native_id = ""
                     session = {**session, "native_session_id": ""}
-                    client = AcpClient(command, env, session["cwd"])
-                    self.acp[session_id] = client
+                    client = self._antigravity_client(command, env, session)
                     client.run(session, turn, f"{notice}\n\nКонтекст предыдущей сессии:\n{context}\n\nТекущий запрос:\n{prompt}")
         except Cancelled:
             reason = "cancelled"
@@ -1157,6 +1455,8 @@ class Manager:
         with self.store.changed:
             self.available(session_id)
             session = self.writable_chat(session_id)
+            if session["provider"] != "antigravity" and session_id not in self.acp:
+                raise ApiError(409, "Этот провайдер не сохраняет ACP-процесс между ходами.")
             if self.has_work(session):
                 raise ApiError(409, "Есть активный ход, сообщения в очереди или запрос разрешения.")
             if session["sleeping"] or (cutoff is not None and (session_id not in self.acp

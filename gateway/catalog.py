@@ -22,13 +22,62 @@ LABELS = {"antigravity": "Antigravity", "codex": "Codex", "claude": "Claude",
           "glm-zai": "GLM (z.ai)", "copilot": "Copilot", "gemini": "Gemini", "alice": "Alice"}
 CLAUDE_ALIASES = {family: f"claude-{family}-5-5" for family in ("opus", "sonnet", "haiku")}
 CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+CODEX_VERSION_RE = re.compile(r"\d+")
+CODEX_AUTO_LATEST_RE = re.compile(r"^gpt-\d+(?:\.\d+)*-(sol|astra)$", re.I)
+
+
+def codex_version_tuple(slug):
+    nums = [int(x) for x in CODEX_VERSION_RE.findall(str(slug or ""))]
+    return tuple(nums) if nums else (0,)
+
+
+def latest_codex_family_model(models, family):
+    fam = (family or "").strip().lower()
+    if fam not in ("sol", "astra"):
+        return ""
+    suffix = "-" + fam
+    matches = []
+    for idx, slug in enumerate(models or ()):
+        if not isinstance(slug, str):
+            continue
+        low = slug.lower()
+        if low.endswith(suffix) and "preview" not in low and CODEX_AUTO_LATEST_RE.fullmatch(slug):
+            matches.append((codex_version_tuple(slug), -idx, slug))
+    if not matches:
+        return ""
+    matches.sort(reverse=True)
+    return matches[0][2]
+
+
+def upgrade_codex_model(model_id, models):
+    raw = (model_id or "").strip()
+    if not raw:
+        return latest_codex_family_model(models, "sol") or ""
+    low = raw.lower()
+    if low in ("sol", "astra"):
+        return latest_codex_family_model(models, low) or raw
+    match = CODEX_AUTO_LATEST_RE.fullmatch(raw)
+    if not match:
+        return raw
+    best = latest_codex_family_model(models, match.group(1))
+    if best and codex_version_tuple(best) >= codex_version_tuple(raw):
+        return best
+    return raw
 ANTIGRAVITY_MODEL_LABELS = {
     "gemini-pro-orchestrator-neon": "Orchestrator (Neon)",
     "gemini-pro-orchestrator": "Orchestrator (Carbon)",
     "gemini-pro-orchestrator-argon": "Orchestrator (Argon)",
 }
-ACP_PERMISSION_MODES = {
+ANTIGRAVITY_PERMISSION_MODES = {
+    "default": ("Автопроверка", "Antigravity автоматически разрешает правки и безопасные команды, спрашивая перед выходом из песочницы."),
+    "bypass": ("Без запросов", "Antigravity запускается с --dangerously-skip-permissions и не спрашивает подтверждения; локальные хуки-сторожа продолжают действовать."),
+    "accept-edits": ("Разрешать правки", "Antigravity автоматически разрешает правки файлов в рабочей папке; команды запрашиваются в чате."),
+    "manual": ("Запрос в чате", "Запросы Antigravity на правки и команды можно одобрить или отклонить в чате."),
+    "deny": ("Отклонять запросы", "Шлюз отклоняет запросы CLI на дополнительные разрешения."),
+}
+KIMI_PERMISSION_MODES = {
     "default": ("Запрос в чате", "Запросы CLI можно одобрить или отклонить в чате."),
+    "auto": ("Авто", "Kimi автоматически одобряет обычные действия. Для остальных действуют правила разрешений Kimi."),
     "deny": ("Отклонять запросы", "Шлюз отклоняет запросы CLI на дополнительные разрешения."),
 }
 DROID_PERMISSION_MODES = {
@@ -37,8 +86,8 @@ DROID_PERMISSION_MODES = {
     "high": ("Автономность: высокая", "Уровень Droid high разрешает операции с серьёзными последствиями."),
 }
 PERMISSION_MODES = {
-    "antigravity": ACP_PERMISSION_MODES,
-    "kimi": ACP_PERMISSION_MODES,
+    "antigravity": ANTIGRAVITY_PERMISSION_MODES,
+    "kimi": KIMI_PERMISSION_MODES,
     "codex": {
         "default": ("Автопроверка", "Запросы на расширение прав проверяет Codex."),
         "manual": ("Запрос в чате", "Запросы на расширение прав решаете вы в чате."),
@@ -84,6 +133,16 @@ def integration_local(local, environ=None):
     return Path(configured) / ".local" if configured and Path(configured).is_dir() else local
 
 
+def integration_environment(data_dir, environ):
+    if environ.get("ORCH_PULT_DIR"):
+        return environ
+    local = data_dir.parent
+    if (data_dir.name == "orch-gateway" and local.name == ".local"
+            and ((local.parent / "pult_usage.py").is_file() or (local / "orchestra/global-usage.json").is_file())):
+        return {**environ, "ORCH_PULT_DIR": str(local.parent)}
+    return environ
+
+
 def load_peer():
     name = "_orch_gateway_peer"
     with _PEER_IMPORT_LOCK:
@@ -108,17 +167,18 @@ def load_peer():
 
 
 class Catalog:
-    def __init__(self, local, locks, *, home=None, registry=None, command=None, environ=None):
+    def __init__(self, local, locks, *, home=None, registry=None, command=None, environ=None, participants=standalone):
         self.local, self.locks = integration_local(local, environ), locks
         self.home = home or Path.home()
-        self.registry = registry if registry is not None else standalone.Registry()
+        self.participants = participants
+        self.registry = registry if registry is not None else participants.Registry()
         self.command_override = command
         self.environ = child_environment(environ)
 
     def command(self, provider):
         if self.command_override:
             return self.command_override(provider)
-        return standalone.cli_command(client_name(provider), home=self.home, env=self.environ)
+        return self.participants.cli_command(client_name(provider), home=self.home, env=self.environ)
 
     def available(self, provider):
         manifest = self.registry.items.get(provider)
@@ -167,8 +227,8 @@ class Catalog:
 
     def codex_models(self):
         cache = read_object(self.home / ".codex/models_cache.json")
-        models = {}
-        for row in cache.get("models") or []:
+        rows = []
+        for idx, row in enumerate(cache.get("models") or []):
             if not isinstance(row, dict) or row.get("visibility") not in ("list", None):
                 continue
             slug = row.get("slug")
@@ -176,8 +236,11 @@ class Catalog:
                 continue
             efforts = [entry["effort"] for entry in row.get("supported_reasoning_levels") or []
                        if isinstance(entry, dict) and isinstance(entry.get("effort"), str)]
-            models[slug] = {"efforts": efforts}
-        return models
+            prio = row.get("priority")
+            prio_val = prio if isinstance(prio, (int, float)) else 9999 + idx
+            rows.append((prio_val, idx, slug, {"efforts": efforts}))
+        rows.sort(key=lambda item: (item[0], item[1]))
+        return {slug: info for _, _, slug, info in rows}
 
     def claude_models(self, manifest):
         settings = read_object(self.home / ".claude/settings.json")
@@ -220,6 +283,8 @@ class Catalog:
                     models[section]["efforts"] = found
         top_model = "kimi-code/k3.1-pro"
         if top_model in models:
+            if not models[top_model].get("efforts"):
+                models[top_model]["efforts"] = ["low", "high", "max"]
             defaults["model"] = top_model
             if "max" in models[top_model].get("efforts", ()):
                 defaults["effort"] = "max"
@@ -232,7 +297,14 @@ class Catalog:
             return self.kimi_models(manifest)
         models, defaults = dict(manifest["models"]), dict(manifest["defaults"])
         if manifest["client"] == "codex":
-            models.update(self.codex_models())
+            cached = self.codex_models()
+            merged = dict(cached)
+            for key, value in models.items():
+                merged.setdefault(key, value)
+            models = merged
+            upgraded = upgrade_codex_model(defaults.get("model") or "sol", models)
+            if upgraded:
+                defaults["model"] = upgraded
         elif provider == "antigravity":
             if defaults["effort"] == "low" and "high" in models.get(defaults["model"], {}).get("efforts", ()):
                 defaults["effort"] = "high"
@@ -242,7 +314,7 @@ class Catalog:
         manifest = self.registry.items.get(provider)
         if manifest is None:
             return {}
-        defaults = (self.model_options(provider, manifest)[1] if provider in ("claude", "antigravity", "kimi")
+        defaults = (self.model_options(provider, manifest)[1] if provider in ("claude", "antigravity", "kimi", "codex")
                     else manifest["defaults"])
         return {key: value or "" for key, value in defaults.items()}
 
@@ -263,6 +335,7 @@ class Catalog:
                 "busy_reason": busy,
                 "default_model": defaults["model"],
                 "default_effort": defaults["effort"],
+                "default_mode": "default",
                 "permission_modes": [{"id": key, "label": label, "description": description}
                                      for key, (label, description) in permission_modes(ident).items()],
                 "models": [{"id": key, **value, **({"label": ANTIGRAVITY_MODEL_LABELS[key]}
@@ -315,17 +388,17 @@ def window_kind(provider, item):
 
 
 class Quotas:
-    def __init__(self, local, factory=None):
-        self.collector = (factory or standalone.UsageCollector)()
+    def __init__(self, local, factory=None, *, environ=None, usage=standalone):
+        self.collector = (factory or usage.UsageCollector)()
+        self.manual_seconds = usage.MANUAL_SECONDS
+        self.refresh_legacy_snapshot = False
         self.lock = threading.Lock()
-        saved = read_object(integration_local(local) / "orchestra/global-usage.json")
+        saved = read_object(integration_local(local, environ) / "orchestra/global-usage.json")
         envelope = saved.get("envelope")
         if isinstance(envelope, dict):
             self.collector.restore(envelope.get("snapshot"))
             claude = self.collector.records.get("claude", {})
-            if "claude" in self.collector.adapters and not claude.get("windows"):
-                # An old snapshot may predate the live Claude adapter.
-                self.collector.last_attempt = None
+            self.refresh_legacy_snapshot = "claude" in self.collector.adapters and not claude.get("windows")
 
     def project(self, snapshot):
         providers = []
@@ -348,10 +421,14 @@ class Quotas:
 
     def read(self, manual=False):
         with self.lock:
+            if self.refresh_legacy_snapshot:
+                # Keep the cached timestamp available until the first collection actually starts.
+                self.collector.last_attempt = None
+                self.refresh_legacy_snapshot = False
             current = self.collector.snapshot()
             if manual and self.collector.last_attempt is not None:
                 elapsed = self.collector.clock() - self.collector.last_attempt
-                retry = math.ceil(standalone.MANUAL_SECONDS - elapsed)
+                retry = math.ceil(self.manual_seconds - elapsed)
                 if retry > 0:
                     message = (f"Обновление квот уже выполняется; повторно через {retry} с."
                                if current.get("collecting")

@@ -3,17 +3,16 @@ import argparse
 import errno
 import json
 import os
-from pathlib import Path
 import signal
 import sys
 
 from .hosts import HOST_ID, TOKEN, RemoteHost, gather, load_hosts, probe
 from .redact import Redactor
-from .server import DEFAULT_DATA, DEFAULT_LOCKS, DEFAULT_PORT, GatewayServer
+from .server import DEFAULT_LOCKS, DEFAULT_PORT, GatewayServer, data_directory
 
 
 def hosts_command(args):
-    directory = Path(args.data_dir)
+    directory = data_directory(args.data_dir)
     self_id = os.environ.get("ORCH_HOST_ID", "").strip()
     try:
         if not self_id:
@@ -55,7 +54,7 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="command", required=True)
     serve = commands.add_parser("serve")
     serve.add_argument("--port", default=DEFAULT_PORT, type=int)
-    serve.add_argument("--data-dir", default=DEFAULT_DATA)
+    serve.add_argument("--data-dir", help="Каталог данных шлюза (по умолчанию ORCH_DATA_DIR или .local/orch-gateway)")
     serve.add_argument("--locks-dir", default=DEFAULT_LOCKS)
     serve.add_argument("--allow-origin", action="append", default=[], dest="allow_origins")
     hosts = commands.add_parser("hosts")
@@ -64,7 +63,7 @@ def main(argv=None):
     tunnel = actions.add_parser("tunnel-cmd")
     tunnel.add_argument("host_id")
     for action in (status, tunnel):
-        action.add_argument("--data-dir", default=DEFAULT_DATA)
+        action.add_argument("--data-dir", help="Каталог данных шлюза")
     status.add_argument("--port", default=DEFAULT_PORT, type=int)
     tunnel.set_defaults(port=DEFAULT_PORT)
     args = parser.parse_args(argv)

@@ -16,6 +16,8 @@ SSH_TARGET = re.compile(r"(?:[A-Za-z0-9_][A-Za-z0-9_.-]*@)?[A-Za-z0-9][A-Za-z0-9
 UNAVAILABLE = "Удалённый хост недоступен."
 MAX_REPLY = 64 << 20
 MAX_FRAME = 16 << 20
+REQUEST_TIMEOUT = 10
+PROBE_TIMEOUT = 8
 
 
 class RemoteUnavailable(Exception):
@@ -40,7 +42,7 @@ class RemoteHost:
                 f"-o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 {self.ssh_target}")
 
     @contextmanager
-    def request(self, method, path, body=None, *, cursor=None, epoch=None, stream=False):
+    def request(self, method, path, body=None, *, cursor=None, epoch=None, stream=False, timeout=REQUEST_TIMEOUT):
         # The HTTP Host names the endpoint behind the forward, whose port can differ.
         headers = {"Host": f"127.0.0.1:{self.remote_port or self.port}",
                    "Accept": "text/event-stream" if stream else "application/json"}
@@ -52,7 +54,7 @@ class RemoteHost:
             headers["Last-Event-ID"] = str(cursor)
         if epoch is not None:
             headers["X-Expected-Epoch"] = epoch
-        conn = HTTPConnection(self.address, self.port, timeout=3)
+        conn = HTTPConnection(self.address, self.port, timeout=timeout)
         try:
             conn.connect()
             if stream:
@@ -167,7 +169,7 @@ def host_status(host_id, label, local, health=None, ssh_command=None):
 def probe(host, *, local=False):
     health = None
     try:
-        with host.request("GET", "/api/health") as response:
+        with host.request("GET", "/api/health", timeout=PROBE_TIMEOUT) as response:
             if response.status == 200:
                 data = read_json(response)
                 if data.get("service") == "orch-gateway" and isinstance(data.get("epoch"), str):

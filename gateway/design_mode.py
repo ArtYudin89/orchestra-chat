@@ -259,6 +259,34 @@ def overlay(extra):
     return path.join(' > ');
   }
   const small = (s) => s && s.length <= 256 ? s : '';
+  function hasAncestor(el, selector) {
+    while (el) {
+      if (el.matches(selector)) return true;
+      el = el.assignedSlot || el.parentElement || el.getRootNode().host;
+    }
+    return false;
+  }
+  // CDP supplies the opaque root in this isolated world. Only geometry leaves it.
+  globalThis.orchDesignOpaqueOverlaps = (root, box) => {
+    if (!(root instanceof ShadowRoot)) return true;
+    const hit = (r) => r.width > 0 && r.height > 0 &&
+      r.left + scrollX < box.x + box.width && r.right + scrollX > box.x &&
+      r.top + scrollY < box.y + box.height && r.bottom + scrollY > box.y;
+    if (Array.from(root.host.getClientRects()).some(hit)) return true;
+    const range = document.createRange();
+    let count = 0;
+    const roots = [root];
+    for (const tree of roots) {
+      const walker = document.createTreeWalker(tree, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        if (++count > 5000) return true;
+        if (node.shadowRoot) roots.push(node.shadowRoot);
+        if (node.nodeType === 3) range.selectNodeContents(node);
+        if (Array.from((node.nodeType === 3 ? range : node).getClientRects()).some(hit)) return true;
+      }
+    }
+    return false;
+  };
   globalThis.orchDesignRead = (id) => {
     if (!held || serial !== id || !picked?.isConnected || !eligible(picked)) return null;
     clear();
@@ -270,29 +298,31 @@ def overlay(extra):
     const intersects = (box) => box.width > 0 && box.height > 0 &&
       box.left < right && box.right > left && box.top < bottom && box.bottom > top;
     let unsafe = false;
-    // Include overlapping controls elsewhere in the document as well as descendants.
-    for (const node of document.querySelectorAll(privateNodes)) {
-      if (getComputedStyle(node).display === 'contents' || Array.from(node.getClientRects()).some(intersects) ||
-          Array.from(node.querySelectorAll('*')).some((child) => intersects(child.getBoundingClientRect()))) {
-        unsafe = true;
-        break;
-      }
-    }
+    // Inspect composed content and overlapping controls outside the selected element.
     const range = document.createRange();
-    const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
     let text = '', pixels = '', count = 0;
-    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-      if (++count > 5000) { unsafe = true; break; }
-      range.selectNodeContents(node);
-      if (!Array.from(range.getClientRects()).some(intersects)) continue;
-      if (node.parentElement?.closest(noText)) {
-        unsafe ||= Boolean(node.parentElement.closest(privateNodes));
-        continue;
+    const roots = [document];
+    scan: for (const root of roots) {
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        if (++count > 16000) { unsafe = true; break scan; }
+        if (node.nodeType === 1) {
+          if (node.shadowRoot) roots.push(node.shadowRoot);
+          if (hasAncestor(node, privateNodes) && Array.from(node.getClientRects()).some(intersects)) unsafe = true;
+          continue;
+        }
+        range.selectNodeContents(node);
+        if (!Array.from(range.getClientRects()).some(intersects)) continue;
+        const parent = node.assignedSlot || node.parentElement || node.getRootNode().host;
+        if (hasAncestor(parent, noText)) {
+          unsafe ||= hasAncestor(parent, privateNodes);
+          continue;
+        }
+        const part = node.data.replace(/\s+/g, ' ').trim();
+        if (pixels.length + part.length > 16384) unsafe = true;
+        else pixels += part + ' ';
+        if (picked.contains(node) && text.length + part.length <= 700) text += part + ' ';
       }
-      const part = node.data.replace(/\s+/g, ' ').trim();
-      if (pixels.length + part.length > 16384) unsafe = true;
-      else pixels += part + ' ';
-      if (picked.contains(node) && text.length + part.length <= 700) text += part + ' ';
     }
     const tag = small(picked.localName);
     const classes = Array.from(picked.classList).slice(0, 16).map(small).filter(Boolean);
@@ -458,6 +488,33 @@ class Browser:
         result = self.call("Runtime.evaluate", expression=expression, uniqueContextId=context, returnByValue=True)
         return result.get("result", {}).get("value")
 
+    def opaque_region_clear(self, context, box):
+        # A closed declarative shadow root, even on an ordinary div, is invisible
+        # to page JavaScript. Chromium supplies the actual roots, including empty ones.
+        try:
+            world = next(key for key, unique in self.contexts.items() if unique == context)
+            nodes = [self.call("DOM.getDocument", depth=-1, pierce=True)["root"]]
+            while nodes:
+                node = nodes.pop()
+                nodes.extend(node.get("children", ()))
+                for shadow in node.get("shadowRoots", ()):
+                    nodes.append(shadow)
+                    if shadow.get("shadowRootType") == "open":
+                        continue
+                    obj = self.call("DOM.resolveNode", backendNodeId=shadow["backendNodeId"],
+                                    executionContextId=world)["object"]["objectId"]
+                    try:
+                        reply = self.call("Runtime.callFunctionOn", objectId=obj, returnByValue=True,
+                                          functionDeclaration="function(box){return globalThis.orchDesignOpaqueOverlaps(this,box)}",
+                                          arguments=[{"value": box}])
+                        if reply.get("result", {}).get("value") is not False:
+                            return False
+                    finally:
+                        self.call("Runtime.releaseObject", objectId=obj)
+        except (ApiError, KeyError, TypeError, StopIteration):
+            return False
+        return True
+
     def capture(self, context, serial):
         expression = f"globalThis.orchDesignRead?.({serial})"
         try:
@@ -466,15 +523,16 @@ class Browser:
                 return
             element, secret = self.owner.element(raw)
             screenshot = None
-            if not secret:
+            if not secret and self.opaque_region_clear(context, element["bbox"]):
                 result = self.call("Page.captureScreenshot", format="png", fromSurface=True,
                                    captureBeyondViewport=False, clip={**element["bbox"], "scale": 1})
                 # A changed document or moving target can make the crop belong to another element.
                 if self.evaluate(context, expression) != raw:
                     return
-                screenshot = base64.b64decode(result.get("data", ""), validate=True)
-                if not screenshot.startswith(PNG) or len(screenshot) > MAX_PNG:
-                    screenshot = None
+                if self.opaque_region_clear(context, element["bbox"]):
+                    screenshot = base64.b64decode(result.get("data", ""), validate=True)
+                    if not screenshot.startswith(PNG) or len(screenshot) > MAX_PNG:
+                        screenshot = None
             self.owner.publish(element, screenshot)
         finally:
             self.evaluate(context, f"globalThis.orchDesignRelease?.({serial})")

@@ -146,6 +146,8 @@ class PeerTree:
                    "title": run["run_id"], "started_at": run["started_at"], "updated_at": run["started_at"],
                    "task_key": "", "peer_mode": "", "peer_caller": "", "gateway_session_id": "",
                    "native_id": run.get("child_native_id", "")}
+            if type(run.get("pid")) is int and run["pid"] > 0:
+                row["pid"] = run["pid"]
             self.apply_run(row, run, "working")
             self.nodes[node_key(row)] = row
             self.active.append(row)
@@ -229,11 +231,11 @@ class PeerTree:
             self.nodes[weakest].update(EMPTY_LINK)
             del self.parents[weakest]
 
-    def page(self, cwd, provider, q, limit):
+    def page(self, cwd, provider, q, limit, placed=()):
         cwd, q = cwd_key(cwd), q.casefold()
 
         def in_workspace(row):
-            return not cwd or cwd_key(row["cwd"]) == cwd
+            return not cwd or cwd_key(row.get("project_cwd") or row["cwd"]) == cwd
 
         def matches(row):
             return (not q or any(q in row[field].casefold() for field in ("title", "native_id", "task_key")))
@@ -244,17 +246,27 @@ class PeerTree:
                 selected[node_key(row)] = row
                 if len(selected) >= limit:
                     break
+        for key in placed:
+            if key.startswith("native:"):
+                row = self.native.get(key[7:])
+                if row and in_workspace(row) and (not provider or provider == row["provider"]) and matches(row):
+                    selected.setdefault(node_key(row), row)
         roots = set(selected)
         current = {key for key, row in self.gateway.items() if not row["archived"] and in_workspace(row)}
         roots.update(key for key in current if matches(self.gateway[key]))
-        active = [row for row in self.active if in_workspace(row) and (
-            self.parents.get(node_key(row)) in roots or (not provider or provider == row["provider"]) and matches(row))]
+        active = [row for row in self.active if (
+            any(anc in roots for anc in ancestry(self.parents.get(node_key(row)), self.parents))
+            or ((in_workspace(row) or any(anc in current for anc in ancestry(self.parents.get(node_key(row)), self.parents)))
+                and (not provider or provider == row["provider"]) and matches(row))
+        )]
         extra = 0
         for row in self.native.values():
             key = node_key(row)
             parent = self.parents.get(key)
-            if (key not in selected and row["link_kind"] == "peer" and in_workspace(row)
-                    and (parent in roots or parent in current and matches(row))):
+            if (key not in selected and row["link_kind"] == "peer"
+                    and (in_workspace(row) or cwd_key(row["cwd"]).startswith(cwd.rstrip("/") + "/"))
+                    and (parent in roots or any(anc in roots for anc in ancestry(parent, self.parents))
+                         or (parent in current and matches(row)))):
                 selected[key] = row
                 extra += 1
                 if extra >= EXTRA_CHILDREN:
